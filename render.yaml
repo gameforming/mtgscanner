@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: manavault-mtg-scanner
+    name: mmtgscanner
     runtime: node
     plan: free
     buildCommand: npm install && npm run build
