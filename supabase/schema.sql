@@ -1,5 +1,5 @@
 -- ManaVault: per gebruiker alleen Scryfall-printing ID, finish en quantity.
--- Prijzen en kaartmetadata blijven in de centrale kaartcatalogus (Cloudflare D1).
+-- Kaartmetadata en prijsindicaties worden via de Render-server bij Scryfall opgehaald.
 
 create table if not exists public.collection (
   user_id uuid not null references auth.users(id) on delete cascade,

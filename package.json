@@ -1,24 +1,31 @@
 {
-  "name": "mana-vault-mtg-scanner",
+  "name": "manavault-mtg-scanner",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "dev": "vite",
+    "dev": "concurrently -k -n api,web \"node server.js\" \"vite --host 0.0.0.0\"",
     "build": "tsc -b && vite build",
+    "start": "node server.js",
     "preview": "vite preview"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.57.4",
+    "express": "^4.21.2",
     "lucide-react": "^0.468.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "tesseract.js": "^5.1.1"
   },
   "devDependencies": {
+    "@types/express": "^5.0.0",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
     "typescript": "~5.7.2",
     "vite": "^6.0.7"
   }

@@ -1,15 +1,13 @@
 import type { CardRecord, Finish } from '../types';
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '');
+// Frontend and Scryfall proxy are deployed together on the same Render service.
+const API_BASE = '';
 
 export function apiConfigured() {
-  return Boolean(API_BASE && !API_BASE.includes('YOUR_WORKER_URL'));
+  return true;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  if (!API_BASE || API_BASE.includes('YOUR_WORKER_URL')) {
-    throw new Error('De kaartserver is nog niet ingesteld. Volg de Cloudflare-stappen in README.md.');
-  }
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
@@ -20,7 +18,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export async function searchCards(q: string) {
-  return request<{ data: CardRecord[] }>(`/api/search?q=${encodeURIComponent(q)}&limit=60`);
+  return request<{ data: CardRecord[]; has_more?: boolean }>(`/api/search?q=${encodeURIComponent(q)}&limit=60`);
 }
 
 export async function resolvePrint(query: {
