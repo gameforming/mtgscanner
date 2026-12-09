@@ -1,0 +1,21 @@
+{
+  "name": "mana-vault-api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:create": "wrangler d1 create mana-vault-cards",
+    "db:schema": "wrangler d1 execute mana-vault-cards --remote --file=./schema.sql",
+    "import:default": "node ./scripts/import-scryfall.mjs default_cards",
+    "import:all": "node ./scripts/import-scryfall.mjs all_cards"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20261209.0",
+    "typescript": "~5.7.2",
+    "wrangler": "^4.50.0"
+  },
+  "dependencies": {
+    "stream-json": "^1.9.1"
+  }
+}

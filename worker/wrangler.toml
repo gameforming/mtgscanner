@@ -1,0 +1,11 @@
+name = "mana-vault-api"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+[vars]
+CORS_ORIGIN = "*"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "mana-vault-cards"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
