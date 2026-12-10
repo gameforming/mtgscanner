@@ -30,6 +30,11 @@ function getOcrWorker() {
   return workerPromise;
 }
 
+/** Prepare OCR in the background after camera startup; never blocks camera preview. */
+export function warmupCardOcr(): Promise<void> {
+  return getOcrWorker().then(() => undefined);
+}
+
 async function cropRegion(blob: Blob, x: number, y: number, width: number, height: number, scale = 3): Promise<Blob> {
   const bitmap = await createImageBitmap(blob);
   try {

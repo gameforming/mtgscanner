@@ -7,8 +7,8 @@ import {
 } from 'lucide-react';
 import { apiConfigured, euro, getCard, getCardsByIds, priceFor, resolvePrint, searchCards } from './lib/api';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
-import { readCardName, readCardNumber } from './lib/scan';
-import { detectCardInVideo, focusCameraTrack, setCameraTorch } from './lib/cardVision';
+import { readCardName, readCardNumber, warmupCardOcr } from './lib/scan';
+import { captureSharpestVideoFrame, detectCardInVideo, focusCameraTrack, setCameraTorch } from './lib/cardVision';
 import type { CardQuad } from './lib/cardVision';
 import type { CardRecord, CollectionRow, Finish } from './types';
 
@@ -422,7 +422,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
   const [torchOn, setTorchOn] = useState(false);
   const [cardDetection, setCardDetection] = useState<CardQuad | null>(null);
   const [stableFor, setStableFor] = useState(0);
-  const [visionStatus, setVisionStatus] = useState('Kaartvormherkenning wordt geladen…');
+  const [visionStatus, setVisionStatus] = useState('Camera klaar — plaats een kaart in het kader.');
   const [scanQuality, setScanQuality] = useState('');
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrProgress, setOcrProgress] = useState(0);
@@ -455,33 +455,52 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
 
   useEffect(() => () => streamRef.current?.getTracks().forEach((track) => track.stop()), []);
   useEffect(() => {
-    if (cameraOn && videoRef.current && streamRef.current) videoRef.current.srcObject = streamRef.current;
+    if (cameraOn && videoRef.current && streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+      void videoRef.current.play().catch(() => undefined);
+    }
   }, [cameraOn]);
 
   async function startCamera() {
     setCameraError('');
-    setVisionStatus('Kaartvormherkenning wordt geladen…');
+    setVisionStatus('Camera starten…');
     visionFailedRef.current = false;
     try {
+      // Request a modest preview size for fast, reliable startup on phones.
+      // The still-photo camera pipeline is used at capture time when supported.
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-          frameRate: { ideal: 30, max: 30 },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 24, max: 30 },
         },
         audio: false,
       });
       streamRef.current = stream;
       const track = stream.getVideoTracks()[0];
-      const focus = track ? await focusCameraTrack(track) : { autofocus: false, torch: false };
-      setFocusStatus(focus.autofocus ? 'Continue autofocus actief' : 'Automatische focus via camera');
-      setTorchAvailable(focus.torch);
+      setFocusStatus('Autofocus van telefoon actief');
+      setTorchAvailable(false);
       setCameraOn(true);
+      setVisionStatus('Camera gereed — plaats de volledige kaart in het kader.');
+
+      // Camera preview is already visible. Focus/exposure controls are applied
+      // in the background and can never delay the first frame from appearing.
+      if (track) {
+        void focusCameraTrack(track).then((focus) => {
+          if (streamRef.current !== stream) return;
+          setFocusStatus(focus.autofocus ? 'Continue autofocus actief' : 'Autofocus via camera');
+          setTorchAvailable(focus.torch);
+        });
+      }
+      // Warm OCR after the preview has appeared. Any network/model loading is
+      // kept off the camera startup path and benefits from browser caching.
+      window.setTimeout(() => { void warmupCardOcr().catch((error) => console.info('OCR wordt bij de eerste scan geladen.', error)); }, 700);
     } catch (caught) {
       setCameraError(caught instanceof Error && caught.name === 'NotAllowedError'
         ? 'Cameratoegang geweigerd. Geef deze website cameratoestemming in je browserinstellingen.'
         : 'Camera niet beschikbaar. Geef toestemming of gebruik de uploadknop.');
+      setVisionStatus('Camera niet beschikbaar.');
     }
   }
 
@@ -559,20 +578,23 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
   async function focusNow() {
     const track = streamRef.current?.getVideoTracks()[0];
     if (!track) return;
+    setFocusStatus('Camera stelt opnieuw scherp…');
     try {
       const capabilities = ((track as any).getCapabilities?.() || {}) as Record<string, any>;
       if (Array.isArray(capabilities.focusMode) && capabilities.focusMode.includes('single-shot')) {
-        await track.applyConstraints({ ...track.getConstraints(), advanced: [{ focusMode: 'single-shot' } as MediaTrackConstraintSet] });
+        // Bound camera-driver calls: some mobile browsers never resolve these.
+        const apply = track.applyConstraints({ ...track.getConstraints(), advanced: [{ focusMode: 'single-shot' } as MediaTrackConstraintSet] });
+        await Promise.race([apply, new Promise<void>((resolve) => window.setTimeout(resolve, 900))]);
         window.setTimeout(() => {
           if (streamRef.current?.getVideoTracks()[0] !== track) return;
           if (Array.isArray(capabilities.focusMode) && capabilities.focusMode.includes('continuous')) {
             void track.applyConstraints({ ...track.getConstraints(), advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet] }).catch(() => undefined);
           }
-        }, 850);
-        setFocusStatus('Opnieuw scherpgesteld');
+        }, 650);
+        setFocusStatus('Scherpstelcommando verstuurd');
       } else {
-        await focusCameraTrack(track);
-        setFocusStatus('Camera gebruikt automatische scherpstelling');
+        await Promise.race([focusCameraTrack(track), new Promise<void>((resolve) => window.setTimeout(resolve, 1000))]);
+        setFocusStatus('Autofocus via camera');
       }
     } catch {
       setFocusStatus('Gebruik de autofocus van je camera');
@@ -597,74 +619,77 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     const ImageCaptureCtor = (window as Window & { ImageCapture?: new (track: MediaStreamTrack) => { takePhoto?: () => Promise<Blob> } }).ImageCapture;
     if (track && ImageCaptureCtor) {
       try {
-        const photo = await new ImageCaptureCtor(track).takePhoto?.();
+        const photoPromise = new ImageCaptureCtor(track).takePhoto?.();
+        const photo = photoPromise
+          ? await Promise.race([photoPromise, new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1800))])
+          : null;
         if (photo) { await recognizeImage(photo); return; }
-      } catch { /* Some mobile browsers expose ImageCapture but do not implement takePhoto. */ }
+      } catch { /* Fall back to the already-running video stream on unsupported devices. */ }
     }
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const context = canvas.getContext('2d');
-    if (!context) return;
-    context.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.98));
-    if (blob) await recognizeImage(blob);
+    try {
+      // Select the least motion-blurred frame from a short 3-frame burst.
+      const bestFrame = await captureSharpestVideoFrame(video, 3);
+      await recognizeImage(bestFrame);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Camera-opname is mislukt.');
+    }
   }
 
   useEffect(() => {
     if (!cameraOn) return;
-    let raf = 0;
-    let lastRun = 0;
+    let timer = 0;
     let detecting = false;
     let alive = true;
-    const tick = (now: number) => {
+    const tick = () => {
       if (!alive) return;
-      if (now - lastRun > 260 && !detecting && !visionFailedRef.current) {
-        lastRun = now;
+      const video = videoRef.current;
+      if (video?.videoWidth && !detecting && !visionFailedRef.current) {
         detecting = true;
-        const video = videoRef.current;
-        if (video?.videoWidth) {
-          void detectCardInVideo(video).then((quad) => {
-            if (!alive) return;
-            setCardDetection(quad);
-            if (quad) {
-              const previous = lastQuadRef.current;
-              const center = (value: CardQuad) => ({
-                x: value.points.reduce((sum, point) => sum + point.x, 0) / 4,
-                y: value.points.reduce((sum, point) => sum + point.y, 0) / 4,
-              });
-              const currentCenter = center(quad);
-              const previousCenter = previous ? center(previous) : null;
-              const movement = previousCenter && video.videoWidth
-                ? Math.hypot(currentCenter.x - previousCenter.x, currentCenter.y - previousCenter.y) / Math.hypot(video.videoWidth, video.videoHeight)
-                : 1;
-              if (previous && movement < 0.018) {
-                if (stableSinceRef.current === null) stableSinceRef.current = now;
-                setStableFor(Math.max(0, now - stableSinceRef.current));
-              } else {
-                stableSinceRef.current = now;
-                setStableFor(0);
-              }
-              lastQuadRef.current = quad;
-              setVisionStatus(stableSinceRef.current && now - stableSinceRef.current > 700
-                ? 'Kaart stabiel in beeld — je kunt scherp vastleggen'
-                : 'Kaart gevonden — houd de telefoon even stil');
+        void detectCardInVideo(video).then((quad) => {
+          if (!alive) return;
+          const now = performance.now();
+          setCardDetection(quad);
+          if (quad) {
+            const previous = lastQuadRef.current;
+            const center = (value: CardQuad) => ({
+              x: value.points.reduce((sum, point) => sum + point.x, 0) / 4,
+              y: value.points.reduce((sum, point) => sum + point.y, 0) / 4,
+            });
+            const currentCenter = center(quad);
+            const previousCenter = previous ? center(previous) : null;
+            const movement = previousCenter
+              ? Math.hypot(currentCenter.x - previousCenter.x, currentCenter.y - previousCenter.y) / Math.hypot(video.videoWidth, video.videoHeight)
+              : 1;
+            if (previous && movement < 0.018) {
+              if (stableSinceRef.current === null) stableSinceRef.current = now;
+              setStableFor(Math.max(0, now - stableSinceRef.current));
             } else {
-              stableSinceRef.current = null;
-              lastQuadRef.current = null;
+              stableSinceRef.current = now;
               setStableFor(0);
-              setVisionStatus('Zoek de volledige kaart binnen het beeld');
             }
-          }).catch(() => {
-            visionFailedRef.current = true;
-            if (alive) setVisionStatus('Vormherkenning niet beschikbaar — gebruik het kader en maak handmatig een foto');
-          }).finally(() => { detecting = false; });
-        } else detecting = false;
+            lastQuadRef.current = quad;
+            setVisionStatus(stableSinceRef.current && now - stableSinceRef.current > 700
+              ? 'Kaart stabiel in beeld — je kunt scherp vastleggen'
+              : 'Kaart gevonden — houd de telefoon even stil');
+          } else {
+            stableSinceRef.current = null;
+            lastQuadRef.current = null;
+            setStableFor(0);
+            setVisionStatus('Plaats de volledige kaart binnen het kader.');
+          }
+        }).catch(() => {
+          visionFailedRef.current = true;
+          if (alive) setVisionStatus('Kaartdetectie tijdelijk niet beschikbaar — gebruik het kader en maak een foto.');
+        }).finally(() => {
+          detecting = false;
+          if (alive) timer = window.setTimeout(tick, 550);
+        });
+        return;
       }
-      raf = window.requestAnimationFrame(tick);
+      timer = window.setTimeout(tick, 550);
     };
-    raf = window.requestAnimationFrame(tick);
-    return () => { alive = false; window.cancelAnimationFrame(raf); };
+    timer = window.setTimeout(tick, 180);
+    return () => { alive = false; window.clearTimeout(timer); };
   }, [cameraOn]);
 
   useEffect(() => {
@@ -766,7 +791,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
       <div className="scanner-capture-panel">
         <div className="panel-heading"><div><span className="eyebrow">01 / CAPTURE</span><h3>Scan je kaart</h3></div><span className="camera-live"><i /> LIVE SCAN</span></div>
         <div className="camera-frame">
-          {cameraOn ? <><video ref={videoRef} autoPlay playsInline muted /><canvas ref={overlayRef} className="camera-overlay" /><div className={`camera-detection-pill ${cardDetection ? 'found' : ''}`}><i />{cardDetection ? (stableFor > 700 ? 'KAART STABIEL' : 'KAART GEVONDEN') : 'KAART ZOEKEN'}</div></> : <div className="camera-placeholder"><div className="camera-placeholder-icon"><Camera size={28} /></div><strong>Houd een kaart in beeld</strong><span>De scanner zoekt automatisch de kaartvorm en stelt scherp waar je telefoon dit ondersteunt.</span></div>}
+          {cameraOn ? <><video ref={videoRef} autoPlay playsInline muted /><canvas ref={overlayRef} className="camera-overlay" /><div className={`camera-card-guide step-${scanStep} ${cardDetection ? 'detected' : ''}`}><span className="guide-highlight" /></div><div className={`camera-detection-pill ${cardDetection ? 'found' : ''}`}><i />{cardDetection ? (stableFor > 700 ? 'KAART STABIEL' : 'KAART GEVONDEN') : 'PLAATS KAART IN KADER'}</div></> : <div className="camera-placeholder"><div className="camera-placeholder-icon"><Camera size={28} /></div><strong>Houd een kaart in beeld</strong><span>De camera start direct. Plaats de kaart in het kader; autofocus wordt door je telefoon geregeld.</span></div>}
         </div>
         {cameraOn && <div className="camera-diagnostics"><span><i className={cardDetection ? 'good' : ''} />{visionStatus}</span><small>{focusStatus}</small></div>}
         {cameraError && <div className="inline-error">{cameraError}</div>}
@@ -776,7 +801,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
           {!cameraOn ? <button className="primary-button" onClick={startCamera}><Camera size={17} /> Open camera</button> : <><button className="primary-button" onClick={captureFrame} disabled={ocrBusy}><ScanLine size={17} /> {scanStep === 1 ? 'Scan naam + mana value' : 'Scan set / nummer'}</button><button className="secondary-button" onClick={focusNow}><Sparkles size={16} /> Focus</button><button className="secondary-button" onClick={stopCamera}><X size={16} /> Stop</button>{torchAvailable && <button className={`secondary-button ${torchOn ? 'selected' : ''}`} onClick={() => void toggleTorch()}>{torchOn ? 'Torch on' : 'Torch'}</button>}</>}
           <label className="upload-button"><Upload size={16} /> Upload foto<input type="file" accept="image/*" capture="environment" onChange={(event) => { const file = event.target.files?.[0]; if (file) void recognizeImage(file); event.currentTarget.value = ''; }} /></label>
         </div>
-        <div className="scanner-tip"><Sparkles size={15} /><span>{scanStep === 1 ? 'Stap 1: houd de bovenste titelbalk scherp in beeld. De mana value wordt daarna betrouwbaar uit Scryfall opgehaald.' : 'Stap 2: richt op de onderste kaartmarge waar het collector number staat. De setcode kun je indien nodig zelf invullen.'}</span></div>
+        <div className="scanner-tip"><Sparkles size={15} /><span>{scanStep === 1 ? 'Stap 1: plaats de hele kaart recht in het kader. We lezen alleen de naamzone; mana value komt van Scryfall.' : 'Stap 2: houd de hele kaart in hetzelfde kader. We lezen alleen de onderste rand met set- en collector number.'}</span></div>
       </div>
 
       <div className="scanner-match-panel">

@@ -78,3 +78,13 @@
 .scan-stage-card-summary small{font-size:9px;color:#a0b7a9}
 .scan-stage-card-summary .text-action{flex:0 0 auto;white-space:nowrap}
 @media(max-width:600px){.scan-step-switcher{gap:6px}.scan-step-tab{padding:9px 8px;gap:7px}.scan-step-index{width:23px;height:23px;flex-basis:23px}.scan-step-tab b{font-size:9px}.scan-step-tab small{font-size:7px}.name-confirm-card{gap:9px;padding:9px 31px 9px 9px}.name-confirm-card>img{width:50px;height:70px}.name-confirm-meta>b{font-size:12px}.scan-stage-card-summary{padding:10px;align-items:flex-start}.scan-stage-card-summary b{font-size:12px}}
+
+/* Fast camera guide: no external computer-vision runtime or network download. */
+.camera-card-guide{position:absolute;z-index:2;left:50%;top:50%;transform:translate(-50%,-50%);width:min(54%,220px);max-height:88%;aspect-ratio:63/88;border:1.5px solid rgba(201,181,255,.92);border-radius:11px;box-shadow:0 0 0 999px rgba(4,7,13,.22),inset 0 0 0 1px rgba(9,12,20,.25);pointer-events:none;transition:border-color .15s,box-shadow .15s}
+.camera-card-guide:before,.camera-card-guide:after{content:"";position:absolute;left:8%;right:8%;height:1px;background:rgba(207,190,255,.45)}
+.camera-card-guide:before{top:17%}.camera-card-guide:after{bottom:17%}
+.camera-card-guide.detected{border-color:#79e6ad;box-shadow:0 0 0 999px rgba(4,7,13,.18),0 0 14px rgba(121,230,173,.34),inset 0 0 0 1px rgba(9,12,20,.2)}
+.camera-card-guide .guide-highlight{position:absolute;left:2%;right:2%;height:17%;border-radius:5px;background:rgba(166,139,255,.13);border:1px solid rgba(197,177,255,.36)}
+.camera-card-guide.step-1 .guide-highlight{top:2%}.camera-card-guide.step-2 .guide-highlight{bottom:2%}
+.camera-card-guide.detected .guide-highlight{background:rgba(91,204,139,.12);border-color:rgba(121,230,173,.48)}
+.camera-frame video{object-fit:cover;transform:translateZ(0)}
