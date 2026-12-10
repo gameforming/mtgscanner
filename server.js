@@ -72,7 +72,7 @@ function mapCard(card) {
     collector_number: card.collector_number,
     lang: card.lang,
     mana_cost: card.mana_cost ?? firstFace?.mana_cost ?? null,
-    mana_value: typeof card.cmc === 'number' ? card.cmc : null,
+    mana_value: card.mana_value ?? card.cmc ?? null,
     type_line: card.type_line ?? firstFace?.type_line ?? null,
     oracle_text: card.oracle_text ?? firstFace?.oracle_text ?? null,
     rarity: card.rarity ?? null,
@@ -115,6 +115,38 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'manavault-render-api', scryfall: 'connected-on-demand' });
 });
 
+app.get('/api/suggest', async (req, res) => {
+  const query = String(req.query.q || '').trim().slice(0, 80);
+  if (query.length < 2) return res.json({ data: [] });
+  const cacheKey = `suggest:${query.toLowerCase()}`;
+  const cached = fromCache(cacheKey);
+  if (cached) return res.json(cached);
+  try {
+    const names = new Set();
+    const autocompleteUrl = new URL(`${SCRYFALL_API}/cards/autocomplete`);
+    autocompleteUrl.searchParams.set('q', query);
+    try {
+      const autocomplete = await scryfallFetch(autocompleteUrl.toString());
+      (autocomplete.data || []).forEach((name) => names.add(name));
+    } catch { /* fuzzy lookup below is a useful fallback */ }
+
+    // Scryfall's fuzzy named-card endpoint adds typo-tolerant recovery.
+    try {
+      const fuzzyUrl = new URL(`${SCRYFALL_API}/cards/named`);
+      fuzzyUrl.searchParams.set('fuzzy', query);
+      const fuzzy = await scryfallFetch(fuzzyUrl.toString());
+      if (fuzzy.name) names.add(fuzzy.name);
+      // For split/adventure/transform names, the full card name is retained.
+    } catch { /* no close fuzzy match is normal while the user is still typing */ }
+
+    const payload = { data: [...names].slice(0, 10) };
+    toCache(cacheKey, payload);
+    res.json(payload);
+  } catch (error) {
+    res.status(502).json({ error: error.message || 'Kaartsuggesties ophalen is mislukt.' });
+  }
+});
+
 app.get('/api/search', async (req, res) => {
   const query = String(req.query.q || '').trim();
   const limit = Math.min(175, Math.max(1, Number(req.query.limit) || 60));
@@ -122,7 +154,18 @@ app.get('/api/search', async (req, res) => {
 
   try {
     // Quote-free text lets Scryfall search card names, rules text, set codes and more.
-    const result = await searchScryfall(query, limit);
+    let result = await searchScryfall(query, limit);
+    // If a name-like query returns nothing, recover common typos with Scryfall's
+    // fuzzy card-name endpoint and search the canonical name. Keep normal
+    // Scryfall query syntax untouched when it already produced results.
+    if (!result.data.length && !/[():]/.test(query)) {
+      try {
+        const fuzzyUrl = new URL(`${SCRYFALL_API}/cards/named`);
+        fuzzyUrl.searchParams.set('fuzzy', query);
+        const fuzzy = await scryfallFetch(fuzzyUrl.toString());
+        if (fuzzy.name) result = await searchScryfall(`!"${fuzzy.name.replaceAll('"', '')}"`, limit);
+      } catch { /* no close name match: return the original empty result */ }
+    }
     res.json(result);
   } catch (error) {
     res.status(502).json({ error: error.message || 'Kaarten zoeken bij Scryfall is mislukt.' });

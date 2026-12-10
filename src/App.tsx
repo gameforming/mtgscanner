@@ -5,8 +5,9 @@ import {
   CircleHelp, ClipboardList, Layers3, LogOut, Minus, Plus, Search, Settings2,
   ShieldCheck, Sparkles, Upload, Wallet, X, ScanLine, Library, SlidersHorizontal,
 } from 'lucide-react';
-import { apiConfigured, euro, getCard, getCardsByIds, priceFor, resolvePrint, searchCards } from './lib/api';
+import { apiConfigured, euro, getCard, getCardsByIds, getCardSuggestions, priceFor, resolvePrint, searchCards } from './lib/api';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
+import CardSearchInput from './lib/CardSearchInput';
 import { readCardName, readCardNumber, warmupCardOcr } from './lib/scan';
 import { captureSharpestVideoFrame, detectCardInVideo, focusCameraTrack, setCameraTorch } from './lib/cardVision';
 import type { CardQuad } from './lib/cardVision';
@@ -326,7 +327,7 @@ function App() {
 
         {tab === 'collection' && <section className="content-section">
           <div className="collection-toolbar">
-            <div className="search-box"><Search size={18} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search cards, sets, collector number..." /><kbd>⌘ K</kbd></div>
+            <div className="search-box"><CardSearchInput value={query} onChange={setQuery} placeholder="Zoek kaarten, typfouten, delen van namen…" /><kbd>⌘ K</kbd></div>
             <button className={`secondary-button ${showFilters ? 'selected' : ''}`} onClick={() => setShowFilters((value) => !value)}><SlidersHorizontal size={16} /> Filters <ChevronDown size={14} /></button>
             <label className="sort-select"><ArrowDownUp size={15} /><select value={sortMode} onChange={(event) => setSortMode(event.target.value as SortMode)}><option value="recent">Recently added</option><option value="name">Name A–Z</option><option value="value">Highest value</option><option value="quantity">Quantity</option></select></label>
           </div>
@@ -533,9 +534,19 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
         result = await searchCards(clean);
         exact = result.data.filter((card) => card.name.toLocaleLowerCase() === clean.toLocaleLowerCase());
       }
+      // OCR often confuses a few letters. Ask Scryfall for typo-tolerant
+      // suggestions, then resolve the canonical card name before rejecting it.
+      if (!exact.length) {
+        const suggestions = await getCardSuggestions(clean);
+        for (const suggestion of suggestions.slice(0, 4)) {
+          const candidateResult = await searchCards(`!"${suggestion.replaceAll('"', '')}"`);
+          const candidateCards = candidateResult.data.filter((card) => card.name.toLocaleLowerCase() === suggestion.toLocaleLowerCase());
+          if (candidateCards.length) { exact = candidateCards; break; }
+        }
+      }
       if (!exact.length) {
         setNameCandidates([]);
-        setError(`Geen kaart met de exacte naam “${clean}” gevonden. Controleer de OCR of verbeter de naam.`);
+        setError(`Geen betrouwbare kaartmatch gevonden voor “${clean}”. Kies een suggestie of pas de naam aan.`);
         return;
       }
       const unique = [...exact].sort((a, b) => (b.released_at || '').localeCompare(a.released_at || ''));
@@ -844,7 +855,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
         </div>
         {scanStep === 1 ? <>
           <form className="identify-form" onSubmit={handleNameSearch}>
-            <label>1. Scan de kaartnaam<input value={cardName} onChange={(event) => { setCardName(event.target.value); setNameCandidates([]); setScanQuality(''); }} placeholder="e.g. Lightning Bolt" required /></label>
+            <label>1. Scan de kaartnaam<CardSearchInput value={cardName} onChange={(value) => { setCardName(value); setNameCandidates([]); setScanQuality(''); }} onSubmit={(value) => { if (value) void lookupCardName(value); }} placeholder="Bijv. Lightning Bolt (ook met typfouten)" /></label>
             <p className="scan-helper-text">Maak eerst alleen een opname van de bovenkant. Scryfall haalt daarna de officiële mana cost en mana value op; die kleine symbolen hoeven we dus niet met OCR te lezen.</p>
             <button className="primary-button full-button" disabled={searching || ocrBusy || !cardName.trim()}>{searching ? 'Kaartnaam zoeken…' : 'Zoek naam + mana value'} <ArrowRight size={17} /></button>
           </form>

@@ -21,6 +21,12 @@ export async function searchCards(q: string) {
   return request<{ data: CardRecord[]; has_more?: boolean }>(`/api/search?q=${encodeURIComponent(q)}&limit=60`);
 }
 
+export async function getCardSuggestions(q: string) {
+  if (q.trim().length < 2) return [] as string[];
+  const result = await request<{ data: string[] }>(`/api/suggest?q=${encodeURIComponent(q.trim())}`);
+  return result.data || [];
+}
+
 export async function resolvePrint(query: {
   name: string;
   collector_number: string;
