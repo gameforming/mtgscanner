@@ -72,6 +72,7 @@ function mapCard(card) {
     collector_number: card.collector_number,
     lang: card.lang,
     mana_cost: card.mana_cost ?? firstFace?.mana_cost ?? null,
+    mana_value: typeof card.cmc === 'number' ? card.cmc : null,
     type_line: card.type_line ?? firstFace?.type_line ?? null,
     oracle_text: card.oracle_text ?? firstFace?.oracle_text ?? null,
     rarity: card.rarity ?? null,

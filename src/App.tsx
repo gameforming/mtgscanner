@@ -7,7 +7,9 @@ import {
 } from 'lucide-react';
 import { apiConfigured, euro, getCard, getCardsByIds, priceFor, resolvePrint, searchCards } from './lib/api';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
-import { readCard } from './lib/scan';
+import { readCardName, readCardNumber } from './lib/scan';
+import { detectCardInVideo, focusCameraTrack, setCameraTorch } from './lib/cardVision';
+import type { CardQuad } from './lib/cardVision';
 import type { CardRecord, CollectionRow, Finish } from './types';
 
 type Tab = 'collection' | 'scan' | 'deck' | 'tools';
@@ -408,13 +410,26 @@ type QueuedScan = { key: string; card: CardRecord; finish: Finish };
 
 function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRecord; finish: Finish }>) => Promise<boolean> }) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const overlayRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const stableSinceRef = useRef<number | null>(null);
+  const lastQuadRef = useRef<CardQuad | null>(null);
+  const visionFailedRef = useRef(false);
   const [cameraError, setCameraError] = useState('');
   const [cameraOn, setCameraOn] = useState(false);
+  const [focusStatus, setFocusStatus] = useState('Autofocus wordt ingesteld…');
+  const [torchAvailable, setTorchAvailable] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
+  const [cardDetection, setCardDetection] = useState<CardQuad | null>(null);
+  const [stableFor, setStableFor] = useState(0);
+  const [visionStatus, setVisionStatus] = useState('Kaartvormherkenning wordt geladen…');
+  const [scanQuality, setScanQuality] = useState('');
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrProgress, setOcrProgress] = useState(0);
   const [ocrText, setOcrText] = useState('');
   const [cardName, setCardName] = useState('');
+  const [scanStep, setScanStep] = useState<1 | 2>(1);
+  const [nameCandidates, setNameCandidates] = useState<CardRecord[]>([]);
   const [collectorNumber, setCollectorNumber] = useState('');
   const [setCode, setSetCode] = useState('');
   const [lang, setLang] = useState('en');
@@ -431,6 +446,11 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     setCameraOn(false);
+    setCardDetection(null);
+    setTorchOn(false);
+    setStableFor(0);
+    stableSinceRef.current = null;
+    lastQuadRef.current = null;
   }, []);
 
   useEffect(() => () => streamRef.current?.getTracks().forEach((track) => track.stop()), []);
@@ -440,49 +460,258 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
 
   async function startCamera() {
     setCameraError('');
+    setVisionStatus('Kaartvormherkenning wordt geladen…');
+    visionFailedRef.current = false;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1600 }, height: { ideal: 2200 } }, audio: false });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 30, max: 30 },
+        },
+        audio: false,
+      });
       streamRef.current = stream;
-      if (videoRef.current) videoRef.current.srcObject = stream;
+      const track = stream.getVideoTracks()[0];
+      const focus = track ? await focusCameraTrack(track) : { autofocus: false, torch: false };
+      setFocusStatus(focus.autofocus ? 'Continue autofocus actief' : 'Automatische focus via camera');
+      setTorchAvailable(focus.torch);
       setCameraOn(true);
-    } catch {
-      setCameraError('Camera niet beschikbaar. Geef toestemming of gebruik de uploadknop.');
+    } catch (caught) {
+      setCameraError(caught instanceof Error && caught.name === 'NotAllowedError'
+        ? 'Cameratoegang geweigerd. Geef deze website cameratoestemming in je browserinstellingen.'
+        : 'Camera niet beschikbaar. Geef toestemming of gebruik de uploadknop.');
     }
   }
 
-  async function recognizeImage(blob: Blob) {
-    setOcrBusy(true); setOcrProgress(0); setError('');
+  async function lookupCardName(name: string) {
+    const clean = name.trim();
+    if (clean.length < 2) { setError('Vul eerst een kaartnaam in.'); return; }
+    setSearching(true); setError(''); setMatches([]); setSelected(null); setLiveCard(null);
     try {
-      const result = await readCard(blob, setOcrProgress);
-      setOcrText(result.text);
-      if (result.name) setCardName(result.name);
-      if (result.collectorNumber) setCollectorNumber(result.collectorNumber);
-      if (!result.name && !result.collectorNumber) setError('Ik kon de kaartnaam of het kaartnummer niet goed lezen. Vul ze handmatig in.');
+      const quoted = clean.replaceAll('"', '');
+      let result: { data: CardRecord[] };
+      try {
+        result = await searchCards(`!"${quoted}"`);
+      } catch {
+        result = await searchCards(clean);
+      }
+      let exact = result.data.filter((card) => card.name.toLocaleLowerCase() === clean.toLocaleLowerCase());
+      if (!exact.length) {
+        result = await searchCards(clean);
+        exact = result.data.filter((card) => card.name.toLocaleLowerCase() === clean.toLocaleLowerCase());
+      }
+      if (!exact.length) {
+        setNameCandidates([]);
+        setError(`Geen kaart met de exacte naam “${clean}” gevonden. Controleer de OCR of verbeter de naam.`);
+        return;
+      }
+      const unique = [...exact].sort((a, b) => (b.released_at || '').localeCompare(a.released_at || ''));
+      setCardName(unique[0].name);
+      setNameCandidates(unique.slice(0, 30));
+      setScanStep(1);
+      setScanQuality(`Kaartnaam bevestigd · mana value ${unique[0].mana_value ?? 'onbekend'}`);
+    } catch (caught) {
+      setNameCandidates([]);
+      setError(caught instanceof Error ? caught.message : 'Kaartnaam zoeken bij Scryfall is mislukt.');
+    } finally { setSearching(false); }
+  }
+
+  async function recognizeImage(blob: Blob) {
+    setOcrBusy(true); setOcrProgress(0); setError(''); setScanQuality('');
+    try {
+      if (scanStep === 1) {
+        const result = await readCardName(blob, setOcrProgress);
+        setOcrText(result.text);
+        const qualityLabel = result.cardDetected
+          ? `Kaart gevonden (${Math.round(result.confidence * 100)}% vormmatch)`
+          : 'Kaartvorm niet gevonden — titelzone uit het middenkader gelezen';
+        setScanQuality(`${qualityLabel} · scherpte ${Math.round(result.sharpness)}`);
+        if (result.name) {
+          setCardName(result.name);
+          if (result.sharpness < 24) setError('De foto is onscherp. Je kunt de naam aanpassen of opnieuw scannen.');
+          else await lookupCardName(result.name);
+        } else {
+          setError('De kaartnaam is niet goed gelezen. Richt de camera op de bovenrand van de kaart en probeer opnieuw, of typ de naam zelf.');
+        }
+      } else {
+        const result = await readCardNumber(blob, setOcrProgress);
+        setOcrText(result.text);
+        const qualityLabel = result.cardDetected
+          ? `Kaart gevonden (${Math.round(result.confidence * 100)}% vormmatch)`
+          : 'Kaartvorm niet gevonden — voettekst uit het middenkader gelezen';
+        setScanQuality(`${qualityLabel} · scherpte ${Math.round(result.sharpness)}`);
+        if (result.collectorNumber) setCollectorNumber(result.collectorNumber);
+        if (result.sharpness < 24) setError('De foto is waarschijnlijk bewogen. Probeer de kaart even stil te houden en scan de onderrand opnieuw.');
+        else if (!result.collectorNumber) setError('Het kaartnummer is niet herkend. Maak een scherpe foto van alleen de onderste rand of vul het nummer handmatig in.');
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'OCR is mislukt. Vul de gegevens handmatig in.');
     } finally { setOcrBusy(false); }
   }
 
+  async function handleNameSearch(event: FormEvent) {
+    event.preventDefault();
+    await lookupCardName(cardName);
+  }
+
+  async function focusNow() {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track) return;
+    try {
+      const capabilities = ((track as any).getCapabilities?.() || {}) as Record<string, any>;
+      if (Array.isArray(capabilities.focusMode) && capabilities.focusMode.includes('single-shot')) {
+        await track.applyConstraints({ ...track.getConstraints(), advanced: [{ focusMode: 'single-shot' } as MediaTrackConstraintSet] });
+        window.setTimeout(() => {
+          if (streamRef.current?.getVideoTracks()[0] !== track) return;
+          if (Array.isArray(capabilities.focusMode) && capabilities.focusMode.includes('continuous')) {
+            void track.applyConstraints({ ...track.getConstraints(), advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet] }).catch(() => undefined);
+          }
+        }, 850);
+        setFocusStatus('Opnieuw scherpgesteld');
+      } else {
+        await focusCameraTrack(track);
+        setFocusStatus('Camera gebruikt automatische scherpstelling');
+      }
+    } catch {
+      setFocusStatus('Gebruik de autofocus van je camera');
+    }
+  }
+
+  async function toggleTorch() {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track) return;
+    const next = !torchOn;
+    const applied = await setCameraTorch(track, next);
+    if (applied) setTorchOn(next);
+    else setCameraError('De lamp/torch kan niet door deze camera worden ingesteld.');
+  }
+
   async function captureFrame() {
     const video = videoRef.current;
+    const track = streamRef.current?.getVideoTracks()[0];
     if (!video || !video.videoWidth) return;
+    await focusNow();
+    // ImageCapture uses the camera's still-photo pipeline where available; the fallback uses the live stream.
+    const ImageCaptureCtor = (window as Window & { ImageCapture?: new (track: MediaStreamTrack) => { takePhoto?: () => Promise<Blob> } }).ImageCapture;
+    if (track && ImageCaptureCtor) {
+      try {
+        const photo = await new ImageCaptureCtor(track).takePhoto?.();
+        if (photo) { await recognizeImage(photo); return; }
+      } catch { /* Some mobile browsers expose ImageCapture but do not implement takePhoto. */ }
+    }
     const canvas = document.createElement('canvas');
     canvas.width = video.videoWidth;
     canvas.height = video.videoHeight;
     const context = canvas.getContext('2d');
     if (!context) return;
     context.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.92));
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.98));
     if (blob) await recognizeImage(blob);
   }
 
+  useEffect(() => {
+    if (!cameraOn) return;
+    let raf = 0;
+    let lastRun = 0;
+    let detecting = false;
+    let alive = true;
+    const tick = (now: number) => {
+      if (!alive) return;
+      if (now - lastRun > 260 && !detecting && !visionFailedRef.current) {
+        lastRun = now;
+        detecting = true;
+        const video = videoRef.current;
+        if (video?.videoWidth) {
+          void detectCardInVideo(video).then((quad) => {
+            if (!alive) return;
+            setCardDetection(quad);
+            if (quad) {
+              const previous = lastQuadRef.current;
+              const center = (value: CardQuad) => ({
+                x: value.points.reduce((sum, point) => sum + point.x, 0) / 4,
+                y: value.points.reduce((sum, point) => sum + point.y, 0) / 4,
+              });
+              const currentCenter = center(quad);
+              const previousCenter = previous ? center(previous) : null;
+              const movement = previousCenter && video.videoWidth
+                ? Math.hypot(currentCenter.x - previousCenter.x, currentCenter.y - previousCenter.y) / Math.hypot(video.videoWidth, video.videoHeight)
+                : 1;
+              if (previous && movement < 0.018) {
+                if (stableSinceRef.current === null) stableSinceRef.current = now;
+                setStableFor(Math.max(0, now - stableSinceRef.current));
+              } else {
+                stableSinceRef.current = now;
+                setStableFor(0);
+              }
+              lastQuadRef.current = quad;
+              setVisionStatus(stableSinceRef.current && now - stableSinceRef.current > 700
+                ? 'Kaart stabiel in beeld — je kunt scherp vastleggen'
+                : 'Kaart gevonden — houd de telefoon even stil');
+            } else {
+              stableSinceRef.current = null;
+              lastQuadRef.current = null;
+              setStableFor(0);
+              setVisionStatus('Zoek de volledige kaart binnen het beeld');
+            }
+          }).catch(() => {
+            visionFailedRef.current = true;
+            if (alive) setVisionStatus('Vormherkenning niet beschikbaar — gebruik het kader en maak handmatig een foto');
+          }).finally(() => { detecting = false; });
+        } else detecting = false;
+      }
+      raf = window.requestAnimationFrame(tick);
+    };
+    raf = window.requestAnimationFrame(tick);
+    return () => { alive = false; window.cancelAnimationFrame(raf); };
+  }, [cameraOn]);
+
+  useEffect(() => {
+    const canvas = overlayRef.current;
+    const video = videoRef.current;
+    if (!canvas || !video || !cameraOn) return;
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * ratio);
+    canvas.height = Math.round(height * ratio);
+    const context = canvas.getContext('2d');
+    if (!context) return;
+    context.scale(ratio, ratio);
+    context.clearRect(0, 0, width, height);
+    if (!cardDetection || !video.videoWidth) return;
+    const scale = Math.max(width / video.videoWidth, height / video.videoHeight);
+    const offsetX = (width - video.videoWidth * scale) / 2;
+    const offsetY = (height - video.videoHeight * scale) / 2;
+    const points = cardDetection.points.map((point) => ({ x: point.x * scale + offsetX, y: point.y * scale + offsetY }));
+    context.beginPath();
+    points.forEach((point, index) => index === 0 ? context.moveTo(point.x, point.y) : context.lineTo(point.x, point.y));
+    context.closePath();
+    context.lineWidth = 3;
+    context.strokeStyle = stableFor > 700 ? '#79e6ad' : '#f0ce76';
+    context.shadowColor = context.strokeStyle;
+    context.shadowBlur = 12;
+    context.stroke();
+    context.shadowBlur = 0;
+    for (const point of points) {
+      context.beginPath(); context.arc(point.x, point.y, 4, 0, Math.PI * 2);
+      context.fillStyle = context.strokeStyle; context.fill();
+    }
+  }, [cameraOn, cardDetection, stableFor]);
+
   async function searchPrintings(event: FormEvent) {
     event.preventDefault();
+    if (!cardName.trim() || !collectorNumber.trim()) {
+      setError('Vul de kaartnaam en het collector number in.');
+      return;
+    }
     setSearching(true); setError(''); setSelected(null); setLiveCard(null); setMatches([]);
     try {
       const result = await resolvePrint({ name: cardName, collector_number: collectorNumber, set_code: setCode, lang });
-      setMatches(result.data);
-      if (!result.data.length) setError('Geen exacte printing gevonden. Controleer naam, collector number en setcode.');
+      const exactName = result.data.filter((card) => card.name.toLocaleLowerCase() === cardName.trim().toLocaleLowerCase());
+      setMatches(exactName.length ? exactName : result.data);
+      if (!result.data.length) setError('Geen printing gevonden met dit kaartnummer. Controleer het nummer en eventueel de setcode.');
     } catch (caught) { setError(caught instanceof Error ? caught.message : 'Zoeken is mislukt.'); }
     finally { setSearching(false); }
   }
@@ -509,9 +738,12 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     setLiveCard(null);
     setMatches([]);
     setCardName('');
+    setNameCandidates([]);
+    setScanStep(1);
     setCollectorNumber('');
     setSetCode('');
     setOcrText('');
+    setScanQuality('');
     setError('');
   }
 
@@ -529,34 +761,63 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
   }
 
   return <section className="content-section scanner-layout">
-    <div className="scanner-intro"><span className="eyebrow">CAMERA · OCR · SCRYFALL PRINT MATCH</span><h2>Find the exact printing.</h2><p>We lezen naam én collector number. Controleer de set en uitvoering voordat de kaart wordt opgeslagen.</p></div>
+    <div className="scanner-intro"><span className="eyebrow">CAMERA · OCR · SCRYFALL PRINT MATCH</span><h2>Herken kaarten in twee stappen.</h2><p>Eerst de kaartnaam en mana value, daarna het setnummer om de exacte uitgave en prijs te vinden.</p></div>
     <div className="scanner-columns">
       <div className="scanner-capture-panel">
-        <div className="panel-heading"><div><span className="eyebrow">01 / CAPTURE</span><h3>Scan your card</h3></div><span className="camera-live"><i /> LIVE SCAN</span></div>
+        <div className="panel-heading"><div><span className="eyebrow">01 / CAPTURE</span><h3>Scan je kaart</h3></div><span className="camera-live"><i /> LIVE SCAN</span></div>
         <div className="camera-frame">
-          {cameraOn ? <video ref={videoRef} autoPlay playsInline muted /> : <div className="camera-placeholder"><div className="camera-placeholder-icon"><Camera size={28} /></div><strong>Position a card in frame</strong><span>Houd de kaart recht en zorg voor voldoende licht.</span></div>}
-          {cameraOn && <div className="scan-guides"><span /><span /></div>}
+          {cameraOn ? <><video ref={videoRef} autoPlay playsInline muted /><canvas ref={overlayRef} className="camera-overlay" /><div className={`camera-detection-pill ${cardDetection ? 'found' : ''}`}><i />{cardDetection ? (stableFor > 700 ? 'KAART STABIEL' : 'KAART GEVONDEN') : 'KAART ZOEKEN'}</div></> : <div className="camera-placeholder"><div className="camera-placeholder-icon"><Camera size={28} /></div><strong>Houd een kaart in beeld</strong><span>De scanner zoekt automatisch de kaartvorm en stelt scherp waar je telefoon dit ondersteunt.</span></div>}
         </div>
+        {cameraOn && <div className="camera-diagnostics"><span><i className={cardDetection ? 'good' : ''} />{visionStatus}</span><small>{focusStatus}</small></div>}
         {cameraError && <div className="inline-error">{cameraError}</div>}
-        {ocrBusy && <div className="progress-wrap"><div className="progress-label"><span>Kaart lezen…</span><b>{Math.round(ocrProgress * 100)}%</b></div><div className="progress-track"><i style={{ width: `${ocrProgress * 100}%` }} /></div></div>}
+        {scanQuality && <div className={`scan-quality ${scanQuality.includes('niet gevonden') ? 'warn' : ''}`}><Sparkles size={14} />{scanQuality}</div>}
+        {ocrBusy && <div className="progress-wrap"><div className="progress-label"><span>{scanStep === 1 ? 'Kaartnaam lezen…' : 'Set / collector number lezen…'}</span><b>{Math.round(ocrProgress * 100)}%</b></div><div className="progress-track"><i style={{ width: `${ocrProgress * 100}%` }} /></div></div>}
         <div className="capture-actions">
-          {!cameraOn ? <button className="primary-button" onClick={startCamera}><Camera size={17} /> Open camera</button> : <><button className="primary-button" onClick={captureFrame} disabled={ocrBusy}><ScanLine size={17} /> Capture & read</button><button className="secondary-button" onClick={stopCamera}><X size={16} /> Stop camera</button></>}
-          <label className="upload-button"><Upload size={16} /> Upload image<input type="file" accept="image/*" capture="environment" onChange={(event) => { const file = event.target.files?.[0]; if (file) void recognizeImage(file); event.currentTarget.value = ''; }} /></label>
+          {!cameraOn ? <button className="primary-button" onClick={startCamera}><Camera size={17} /> Open camera</button> : <><button className="primary-button" onClick={captureFrame} disabled={ocrBusy}><ScanLine size={17} /> {scanStep === 1 ? 'Scan naam + mana value' : 'Scan set / nummer'}</button><button className="secondary-button" onClick={focusNow}><Sparkles size={16} /> Focus</button><button className="secondary-button" onClick={stopCamera}><X size={16} /> Stop</button>{torchAvailable && <button className={`secondary-button ${torchOn ? 'selected' : ''}`} onClick={() => void toggleTorch()}>{torchOn ? 'Torch on' : 'Torch'}</button>}</>}
+          <label className="upload-button"><Upload size={16} /> Upload foto<input type="file" accept="image/*" capture="environment" onChange={(event) => { const file = event.target.files?.[0]; if (file) void recognizeImage(file); event.currentTarget.value = ''; }} /></label>
         </div>
-        <div className="scanner-tip"><Sparkles size={15} /><span>Tip: zorg dat de kaartnaam bovenaan en het kaartnummer onderaan scherp in beeld staan.</span></div>
+        <div className="scanner-tip"><Sparkles size={15} /><span>{scanStep === 1 ? 'Stap 1: houd de bovenste titelbalk scherp in beeld. De mana value wordt daarna betrouwbaar uit Scryfall opgehaald.' : 'Stap 2: richt op de onderste kaartmarge waar het collector number staat. De setcode kun je indien nodig zelf invullen.'}</span></div>
       </div>
 
       <div className="scanner-match-panel">
-        <div className="panel-heading"><div><span className="eyebrow">02 / IDENTIFY</span><h3>Confirm card details</h3></div><span className="step-number">02</span></div>
-        <form className="identify-form" onSubmit={searchPrintings}>
-          <label>Card name<input value={cardName} onChange={(event) => setCardName(event.target.value)} placeholder="e.g. Lightning Bolt" required /></label>
-          <div className="form-two"><label>Collector number<input value={collectorNumber} onChange={(event) => setCollectorNumber(event.target.value)} placeholder="123 / 280" required /></label><label>Set code <span className="optional-label">OPTIONAL</span><input value={setCode} onChange={(event) => setSetCode(event.target.value)} placeholder="e.g. mkm" /></label></div>
-          <label>Card language<select value={lang} onChange={(event) => setLang(event.target.value)}><option value="en">English</option><option value="nl">Nederlands</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="it">Italiano</option><option value="es">Español</option><option value="ja">日本語</option><option value="pt">Português</option><option value="zhs">简体中文</option><option value="zht">繁體中文</option><option value="ko">한국어</option><option value="ru">Русский</option></select></label>
-          <button className="primary-button full-button" disabled={searching || !cardName.trim() || !collectorNumber.trim()}>{searching ? 'Printings zoeken…' : 'Find exact printing'} <ArrowRight size={17} /></button>
-        </form>
+        <div className="panel-heading"><div><span className="eyebrow">02 / TWO-STEP RECOGNITION</span><h3>Kaart herkennen</h3></div><span className="step-number">0{scanStep}</span></div>
+        <div className="scan-step-switcher">
+          <button type="button" className={`scan-step-tab ${scanStep === 1 ? 'active' : nameCandidates.length ? 'complete' : ''}`} onClick={() => { setScanStep(1); setError(''); }}>
+            <span className="scan-step-index">{nameCandidates.length ? <Check size={14} /> : '1'}</span><span><b>Scan naam</b><small>Naam + mana value</small></span>
+          </button>
+          <button type="button" className={`scan-step-tab ${scanStep === 2 ? 'active' : ''}`} disabled={!nameCandidates.length} onClick={() => { setScanStep(2); setError(''); }}>
+            <span className="scan-step-index">2</span><span><b>Scan set / nummer</b><small>Exacte uitgave</small></span>
+          </button>
+        </div>
+        {scanStep === 1 ? <>
+          <form className="identify-form" onSubmit={handleNameSearch}>
+            <label>1. Scan de kaartnaam<input value={cardName} onChange={(event) => { setCardName(event.target.value); setNameCandidates([]); setScanQuality(''); }} placeholder="e.g. Lightning Bolt" required /></label>
+            <p className="scan-helper-text">Maak eerst alleen een opname van de bovenkant. Scryfall haalt daarna de officiële mana cost en mana value op; die kleine symbolen hoeven we dus niet met OCR te lezen.</p>
+            <button className="primary-button full-button" disabled={searching || ocrBusy || !cardName.trim()}>{searching ? 'Kaartnaam zoeken…' : 'Zoek naam + mana value'} <ArrowRight size={17} /></button>
+          </form>
+          {nameCandidates.length > 0 && <div className="name-confirm-card">
+            <img src={nameCandidates[0].image_small || nameCandidates[0].image_normal || ''} alt={nameCandidates[0].name} />
+            <div className="name-confirm-meta"><span className="eyebrow">SCRYFALL CARD MATCH</span><b>{nameCandidates[0].name}</b><span>{nameCandidates[0].mana_cost || 'No mana cost'}</span><strong>Mana value: {nameCandidates[0].mana_value ?? '—'}</strong><small>{nameCandidates[0].type_line || ''}</small></div>
+            <Check className="name-confirm-check" size={19} />
+          </div>}
+          <button type="button" className="primary-button full-button scan-next-step" disabled={!nameCandidates.length} onClick={() => { setScanStep(2); setCollectorNumber(''); setSetCode(''); setMatches([]); setError(''); }}>
+            Naam klopt — scan set / nummer <ArrowRight size={17} />
+          </button>
+        </> : <>
+          <div className="scan-stage-card-summary">
+            <div><span className="eyebrow">STAP 1 BEVESTIGD</span><b>{nameCandidates[0]?.name || cardName}</b><small>{nameCandidates[0]?.mana_cost || 'No mana cost'} · Mana value {nameCandidates[0]?.mana_value ?? '—'}</small></div>
+            <button type="button" className="text-action" onClick={() => { setScanStep(1); setError(''); }}>Wijzig naam</button>
+          </div>
+          <form className="identify-form" onSubmit={searchPrintings}>
+            <label>2. Scan het collector number<input value={collectorNumber} onChange={(event) => setCollectorNumber(event.target.value)} placeholder="e.g. 123 or 123/280" required /></label>
+            <label>Setcode <span className="optional-label">OPTIONAL</span><input value={setCode} onChange={(event) => setSetCode(event.target.value)} placeholder="e.g. mkm" /></label>
+            <label>Kaarttaal<select value={lang} onChange={(event) => setLang(event.target.value)}><option value="en">English</option><option value="nl">Nederlands</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="it">Italiano</option><option value="es">Español</option><option value="ja">日本語</option><option value="pt">Português</option><option value="zhs">简体中文</option><option value="zht">繁體中文</option><option value="ko">한국어</option><option value="ru">Русский</option></select></label>
+            <button className="primary-button full-button" disabled={searching || !cardName.trim() || !collectorNumber.trim()}>{searching ? 'Exacte printing zoeken…' : 'Zoek exacte uitgave'} <ArrowRight size={17} /></button>
+          </form>
+        </>}
         {error && <div className="inline-error">{error}</div>}
-        {ocrText && <details className="ocr-details"><summary>OCR-herkenning bekijken</summary><pre>{ocrText}</pre></details>}
-        {matches.length > 0 && <div className="match-results"><div className="result-label">{matches.length} PRINTING{matches.length === 1 ? '' : 'S'} FOUND — SELECT THE MATCH</div>
+        {ocrText && <details className="ocr-details"><summary>OCR-herkenning bekijken ({scanStep === 1 ? 'kaartnaam' : 'set / nummer'})</summary><pre>{ocrText}</pre></details>}
+        {matches.length > 0 && <div className="match-results"><div className="result-label">{matches.length} UITGAVE{matches.length === 1 ? '' : 'N'} GEVONDEN — KIES DE JUISTE</div>
           {matches.map((card) => <button key={card.id} className={`printing-option ${selected?.id === card.id ? 'chosen' : ''}`} onClick={() => void chooseCard(card)} type="button"><img src={card.image_small || ''} alt="" /><span className="printing-meta"><b>{card.set_name}</b><small>{card.set_code.toUpperCase()} · #{card.collector_number} · {card.lang.toUpperCase()}</small></span><span className="printing-price">{euro(priceFor(card, finish))}</span>{selected?.id === card.id ? <Check size={16} /> : <ArrowRight size={15} />}</button>)}
         </div>}
       </div>

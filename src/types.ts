@@ -8,6 +8,7 @@ export interface CardRecord {
   collector_number: string;
   lang: string;
   mana_cost: string | null;
+  mana_value?: number | null;
   type_line: string | null;
   oracle_text: string | null;
   rarity: string | null;
