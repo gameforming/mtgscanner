@@ -1,0 +1,19 @@
+MTGScanner – OCR schaduwcorrectie + laptopcamera
+
+Deze update verbetert OCR bij schaduwen, reflecties en ongelijk licht. De scanner maakt drie versies van de naam-/nummeruitsnede:
+1. lokale schaduwcorrectie (compenseert donkere en lichte zones),
+2. normale grijswaarden/contrast,
+3. adaptieve zwart-witdrempel (helpt bij schaduw en lichte reflecties).
+De beste OCR-uitkomst wordt gekozen. Extra OCR-symbolen worden uit de herkende kaartnaam gefilterd.
+
+Laptop/desktop: de camera probeert eerst de achtercamera (handig op telefoons). Als een laptop die niet heeft of de browser die constraint afwijst, probeert hij automatisch de standaard webcam. Gebruik de site via HTTPS (Render URL), geef cameratoegang en kies zo nodig de webcam in de browser-adresbalkinstellingen.
+
+INSTALLATIE
+Vervang in GitHub deze bestanden vanuit de ZIP:
+- src/App.tsx
+- src/lib/scan.ts
+
+Laat src/lib/cardVision.ts, src/styles.css, package.json, server.js en alle Supabase-instellingen staan zoals ze zijn.
+Commit naar main en wacht tot Render Live is. Op een laptop: open Chrome/Edge, geef cameratoestemming en kies de webcam als er meerdere camera's zijn.
+
+Let op: schaduwcorrectie verbetert OCR, maar kan glanzende sleeves/sterke spiegeling niet volledig herstellen. Gebruik diffuus licht en houd de kaart zo recht mogelijk. De mana value wordt na kaartnaamherkenning uit Scryfall opgehaald; OCR hoeft mana-symbolen niet te lezen.
