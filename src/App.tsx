@@ -10,6 +10,7 @@ import { isSupabaseConfigured, supabase } from './lib/supabase';
 import { readCardName, readCardNumber, warmupCardOcr } from './lib/scan';
 import { captureSharpestVideoFrame, detectCardInVideo, focusCameraTrack, setCameraTorch } from './lib/cardVision';
 import type { CardQuad } from './lib/cardVision';
+import { measureCardMotion } from './lib/scanMotion';
 import type { CardRecord, CollectionRow, Finish } from './types';
 
 type Tab = 'collection' | 'scan' | 'deck' | 'tools';
@@ -632,7 +633,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
       try {
         const photoPromise = new ImageCaptureCtor(track).takePhoto?.();
         const photo = photoPromise
-          ? await Promise.race([photoPromise, new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1800))])
+          ? await Promise.race([photoPromise, new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 650))])
           : null;
         if (photo) { await recognizeImage(photo); return; }
       } catch { /* Fall back to the already-running video stream on unsupported devices. */ }
@@ -663,16 +664,10 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
           if (quad) {
             cardAbsentSinceRef.current = null;
             const previous = lastQuadRef.current;
-            const center = (value: CardQuad) => ({
-              x: value.points.reduce((sum, point) => sum + point.x, 0) / 4,
-              y: value.points.reduce((sum, point) => sum + point.y, 0) / 4,
-            });
-            const currentCenter = center(quad);
-            const previousCenter = previous ? center(previous) : null;
-            const movement = previousCenter
-              ? Math.hypot(currentCenter.x - previousCenter.x, currentCenter.y - previousCenter.y) / Math.hypot(video.videoWidth, video.videoHeight)
-              : 1;
-            if (previous && movement < 0.018) {
+            const motion = previous
+              ? measureCardMotion(previous, quad, video.videoWidth, video.videoHeight)
+              : { score: 1, stable: false };
+            if (previous && motion.stable) {
               if (stableSinceRef.current === null) stableSinceRef.current = now;
               setStableFor(Math.max(0, now - stableSinceRef.current));
             } else {
@@ -681,13 +676,13 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
             }
             lastQuadRef.current = quad;
             const stableDuration = stableSinceRef.current ? now - stableSinceRef.current : 0;
-            setVisionStatus(stableDuration > 1100
-              ? 'Kaart stabiel — automatische opname…'
+            setVisionStatus(stableDuration > 850
+              ? 'Kaart stabiel — multi-frame scan…'
               : 'Kaart gevonden — houd hem even stil');
             // Capture automatically after sustained stability. The burst selector
             // chooses the sharpest frame, so a briefly moving card is less likely
             // to produce a blurred OCR input.
-            if (stableDuration > 1100 && autoCaptureArmedRef.current && !autoCaptureBusyRef.current) {
+            if (stableDuration > 850 && autoCaptureArmedRef.current && !autoCaptureBusyRef.current) {
               autoCaptureArmedRef.current = false;
               autoCaptureBusyRef.current = true;
               stableSinceRef.current = null;
@@ -715,13 +710,13 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
           if (alive) setVisionStatus('Kaartdetectie tijdelijk niet beschikbaar — gebruik het kader en maak een foto.');
         }).finally(() => {
           detecting = false;
-          if (alive) timer = window.setTimeout(tick, 550);
+          if (alive) timer = window.setTimeout(tick, 260);
         });
         return;
       }
-      timer = window.setTimeout(tick, 550);
+      timer = window.setTimeout(tick, 260);
     };
-    timer = window.setTimeout(tick, 180);
+    timer = window.setTimeout(tick, 120);
     return () => { alive = false; window.clearTimeout(timer); };
   }, [cameraOn, scanStep]);
 
@@ -824,7 +819,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
       <div className="scanner-capture-panel">
         <div className="panel-heading"><div><span className="eyebrow">01 / CAPTURE</span><h3>Scan je kaart</h3></div><span className="camera-live"><i /> LIVE SCAN</span></div>
         <div className="camera-frame">
-          {cameraOn ? <><video ref={videoRef} autoPlay playsInline muted /><canvas ref={overlayRef} className="camera-overlay" /><div className={`camera-card-guide step-${scanStep} ${cardDetection ? 'detected' : ''}`}><span className="guide-highlight" /></div><div className={`camera-detection-pill ${cardDetection ? 'found' : ''}`}><i />{cardDetection ? (stableFor > 1100 ? 'AUTOMATISCHE OPNAME' : 'KAART GEVONDEN') : 'PLAATS KAART IN KADER'}</div></> : <div className="camera-placeholder"><div className="camera-placeholder-icon"><Camera size={28} /></div><strong>Houd een kaart in beeld</strong><span>De camera start direct. Plaats de kaart in het kader; autofocus wordt door je telefoon geregeld.</span></div>}
+          {cameraOn ? <><video ref={videoRef} autoPlay playsInline muted /><canvas ref={overlayRef} className="camera-overlay" /><div className={`camera-card-guide step-${scanStep} ${cardDetection ? 'detected' : ''}`}><span className="guide-highlight" /></div><div className={`camera-detection-pill ${cardDetection ? 'found' : ''}`}><i />{cardDetection ? (stableFor > 850 ? 'AUTOMATISCHE OPNAME' : 'KAART GEVONDEN') : 'PLAATS KAART IN KADER'}</div></> : <div className="camera-placeholder"><div className="camera-placeholder-icon"><Camera size={28} /></div><strong>Houd een kaart in beeld</strong><span>De camera start direct. Plaats de kaart in het kader; autofocus wordt door je telefoon geregeld.</span></div>}
         </div>
         {cameraOn && <div className="camera-diagnostics"><span><i className={cardDetection ? 'good' : ''} />{visionStatus}</span><small>{focusStatus}</small></div>}
         {cameraError && <div className="inline-error">{cameraError}</div>}
@@ -834,7 +829,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
           {!cameraOn ? <button className="primary-button" onClick={startCamera}><Camera size={17} /> Open camera</button> : <><button className="primary-button" onClick={captureFrame} disabled={ocrBusy}><ScanLine size={17} /> {scanStep === 1 ? 'Maak handmatig foto' : 'Maak handmatig foto'}</button><button className="secondary-button" onClick={focusNow}><Sparkles size={16} /> Focus</button><button className="secondary-button" onClick={stopCamera}><X size={16} /> Stop</button>{torchAvailable && <button className={`secondary-button ${torchOn ? 'selected' : ''}`} onClick={() => void toggleTorch()}>{torchOn ? 'Torch on' : 'Torch'}</button>}</>}
           <label className="upload-button"><Upload size={16} /> Upload foto<input type="file" accept="image/*" capture="environment" onChange={(event) => { const file = event.target.files?.[0]; if (file) void recognizeImage(file); event.currentTarget.value = ''; }} /></label>
         </div>
-        <div className="scanner-tip"><Sparkles size={15} /><span>Automatisch scannen: houd de kaart ongeveer 1 seconde stil. De scanner kiest de scherpste opname. Je kunt ook handmatig een foto maken. {scanStep === 1 ? 'Stap 1 leest de naam; mana value komt van Scryfall.' : 'Stap 2 leest set- en collector number.'}</span></div>
+        <div className="scanner-tip"><Sparkles size={15} /><span>Automatisch scannen: houd de kaart ongeveer 0,9 seconde stil. De scanner kiest de scherpste opname. Je kunt ook handmatig een foto maken. {scanStep === 1 ? 'Stap 1 leest de naam; mana value komt van Scryfall.' : 'Stap 2 leest set- en collector number.'}</span></div>
       </div>
 
       <div className="scanner-match-panel">

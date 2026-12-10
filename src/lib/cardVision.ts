@@ -1,3 +1,4 @@
+import { measureImageQuality } from './scanQuality';
 /**
  * Lightweight, dependency-free card vision for mobile browsers.
  *
@@ -203,7 +204,7 @@ function sharpnessScore(canvas: HTMLCanvasElement): number {
   return Math.max(0, squares / Math.max(1, count) - mean * mean);
 }
 
-export async function captureSharpestVideoFrame(video: HTMLVideoElement, frameCount = 3): Promise<Blob> {
+export async function captureSharpestVideoFrame(video: HTMLVideoElement, frameCount = 5): Promise<Blob> {
   if (!video.videoWidth || !video.videoHeight) throw new Error('De camera is nog niet klaar.');
   const canvas = document.createElement('canvas');
   canvas.width = video.videoWidth;
@@ -213,11 +214,12 @@ export async function captureSharpestVideoFrame(video: HTMLVideoElement, frameCo
 
   let bestBlob: Blob | null = null;
   let bestScore = -1;
-  const count = Math.max(1, Math.min(4, frameCount));
+  const count = Math.max(1, Math.min(5, frameCount));
   for (let frame = 0; frame < count; frame++) {
-    if (frame > 0) await new Promise<void>((resolve) => window.setTimeout(resolve, 85));
+    if (frame > 0) await new Promise<void>((resolve) => window.setTimeout(resolve, 65));
     context.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const score = sharpnessScore(canvas);
+    const quality = measureImageQuality(canvas);
+    const score = sharpnessScore(canvas) * 0.72 + quality.score * 180 * 0.28 - quality.glareRatio * 80;
     const candidate = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.96));
     if (candidate && score > bestScore) {
       bestBlob = candidate;
