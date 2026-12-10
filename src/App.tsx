@@ -415,6 +415,9 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
   const stableSinceRef = useRef<number | null>(null);
   const lastQuadRef = useRef<CardQuad | null>(null);
   const visionFailedRef = useRef(false);
+  const autoCaptureArmedRef = useRef(true);
+  const autoCaptureBusyRef = useRef(false);
+  const cardAbsentSinceRef = useRef<number | null>(null);
   const [cameraError, setCameraError] = useState('');
   const [cameraOn, setCameraOn] = useState(false);
   const [focusStatus, setFocusStatus] = useState('Autofocus wordt ingesteld…');
@@ -451,6 +454,9 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     setStableFor(0);
     stableSinceRef.current = null;
     lastQuadRef.current = null;
+    autoCaptureArmedRef.current = true;
+    autoCaptureBusyRef.current = false;
+    cardAbsentSinceRef.current = null;
   }, []);
 
   useEffect(() => () => streamRef.current?.getTracks().forEach((track) => track.stop()), []);
@@ -468,15 +474,20 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     try {
       // Request a modest preview size for fast, reliable startup on phones.
       // The still-photo camera pipeline is used at capture time when supported.
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-          frameRate: { ideal: 24, max: 30 },
-        },
-        audio: false,
-      });
+      // Prefer the rear camera on phones. Desktop/laptop webcams often do not
+      // expose a facingMode, so retry with a plain video constraint if needed.
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 } },
+          audio: false,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 } },
+          audio: false,
+        });
+      }
       streamRef.current = stream;
       const track = stream.getVideoTracks()[0];
       setFocusStatus('Autofocus van telefoon actief');
@@ -650,6 +661,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
           const now = performance.now();
           setCardDetection(quad);
           if (quad) {
+            cardAbsentSinceRef.current = null;
             const previous = lastQuadRef.current;
             const center = (value: CardQuad) => ({
               x: value.points.reduce((sum, point) => sum + point.x, 0) / 4,
@@ -668,13 +680,34 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
               setStableFor(0);
             }
             lastQuadRef.current = quad;
-            setVisionStatus(stableSinceRef.current && now - stableSinceRef.current > 700
-              ? 'Kaart stabiel in beeld — je kunt scherp vastleggen'
-              : 'Kaart gevonden — houd de telefoon even stil');
+            const stableDuration = stableSinceRef.current ? now - stableSinceRef.current : 0;
+            setVisionStatus(stableDuration > 1100
+              ? 'Kaart stabiel — automatische opname…'
+              : 'Kaart gevonden — houd hem even stil');
+            // Capture automatically after sustained stability. The burst selector
+            // chooses the sharpest frame, so a briefly moving card is less likely
+            // to produce a blurred OCR input.
+            if (stableDuration > 1100 && autoCaptureArmedRef.current && !autoCaptureBusyRef.current) {
+              autoCaptureArmedRef.current = false;
+              autoCaptureBusyRef.current = true;
+              stableSinceRef.current = null;
+              lastQuadRef.current = null;
+              void captureFrame().finally(() => {
+                autoCaptureBusyRef.current = false;
+                // Do not immediately rescan the same card. The no-card detector
+                // rearms step 1 after removal; step 2 rearms after removal too.
+              });
+            }
           } else {
             stableSinceRef.current = null;
             lastQuadRef.current = null;
             setStableFor(0);
+            if (autoCaptureBusyRef.current === false && scanStep === 2) {
+              if (cardAbsentSinceRef.current === null) cardAbsentSinceRef.current = now;
+              if (now - cardAbsentSinceRef.current > 650) autoCaptureArmedRef.current = true;
+            } else if (scanStep === 1) {
+              autoCaptureArmedRef.current = true;
+            }
             setVisionStatus('Plaats de volledige kaart binnen het kader.');
           }
         }).catch(() => {
@@ -690,7 +723,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     };
     timer = window.setTimeout(tick, 180);
     return () => { alive = false; window.clearTimeout(timer); };
-  }, [cameraOn]);
+  }, [cameraOn, scanStep]);
 
   useEffect(() => {
     const canvas = overlayRef.current;
@@ -791,26 +824,26 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
       <div className="scanner-capture-panel">
         <div className="panel-heading"><div><span className="eyebrow">01 / CAPTURE</span><h3>Scan je kaart</h3></div><span className="camera-live"><i /> LIVE SCAN</span></div>
         <div className="camera-frame">
-          {cameraOn ? <><video ref={videoRef} autoPlay playsInline muted /><canvas ref={overlayRef} className="camera-overlay" /><div className={`camera-card-guide step-${scanStep} ${cardDetection ? 'detected' : ''}`}><span className="guide-highlight" /></div><div className={`camera-detection-pill ${cardDetection ? 'found' : ''}`}><i />{cardDetection ? (stableFor > 700 ? 'KAART STABIEL' : 'KAART GEVONDEN') : 'PLAATS KAART IN KADER'}</div></> : <div className="camera-placeholder"><div className="camera-placeholder-icon"><Camera size={28} /></div><strong>Houd een kaart in beeld</strong><span>De camera start direct. Plaats de kaart in het kader; autofocus wordt door je telefoon geregeld.</span></div>}
+          {cameraOn ? <><video ref={videoRef} autoPlay playsInline muted /><canvas ref={overlayRef} className="camera-overlay" /><div className={`camera-card-guide step-${scanStep} ${cardDetection ? 'detected' : ''}`}><span className="guide-highlight" /></div><div className={`camera-detection-pill ${cardDetection ? 'found' : ''}`}><i />{cardDetection ? (stableFor > 1100 ? 'AUTOMATISCHE OPNAME' : 'KAART GEVONDEN') : 'PLAATS KAART IN KADER'}</div></> : <div className="camera-placeholder"><div className="camera-placeholder-icon"><Camera size={28} /></div><strong>Houd een kaart in beeld</strong><span>De camera start direct. Plaats de kaart in het kader; autofocus wordt door je telefoon geregeld.</span></div>}
         </div>
         {cameraOn && <div className="camera-diagnostics"><span><i className={cardDetection ? 'good' : ''} />{visionStatus}</span><small>{focusStatus}</small></div>}
         {cameraError && <div className="inline-error">{cameraError}</div>}
         {scanQuality && <div className={`scan-quality ${scanQuality.includes('niet gevonden') ? 'warn' : ''}`}><Sparkles size={14} />{scanQuality}</div>}
         {ocrBusy && <div className="progress-wrap"><div className="progress-label"><span>{scanStep === 1 ? 'Kaartnaam lezen…' : 'Set / collector number lezen…'}</span><b>{Math.round(ocrProgress * 100)}%</b></div><div className="progress-track"><i style={{ width: `${ocrProgress * 100}%` }} /></div></div>}
         <div className="capture-actions">
-          {!cameraOn ? <button className="primary-button" onClick={startCamera}><Camera size={17} /> Open camera</button> : <><button className="primary-button" onClick={captureFrame} disabled={ocrBusy}><ScanLine size={17} /> {scanStep === 1 ? 'Scan naam + mana value' : 'Scan set / nummer'}</button><button className="secondary-button" onClick={focusNow}><Sparkles size={16} /> Focus</button><button className="secondary-button" onClick={stopCamera}><X size={16} /> Stop</button>{torchAvailable && <button className={`secondary-button ${torchOn ? 'selected' : ''}`} onClick={() => void toggleTorch()}>{torchOn ? 'Torch on' : 'Torch'}</button>}</>}
+          {!cameraOn ? <button className="primary-button" onClick={startCamera}><Camera size={17} /> Open camera</button> : <><button className="primary-button" onClick={captureFrame} disabled={ocrBusy}><ScanLine size={17} /> {scanStep === 1 ? 'Maak handmatig foto' : 'Maak handmatig foto'}</button><button className="secondary-button" onClick={focusNow}><Sparkles size={16} /> Focus</button><button className="secondary-button" onClick={stopCamera}><X size={16} /> Stop</button>{torchAvailable && <button className={`secondary-button ${torchOn ? 'selected' : ''}`} onClick={() => void toggleTorch()}>{torchOn ? 'Torch on' : 'Torch'}</button>}</>}
           <label className="upload-button"><Upload size={16} /> Upload foto<input type="file" accept="image/*" capture="environment" onChange={(event) => { const file = event.target.files?.[0]; if (file) void recognizeImage(file); event.currentTarget.value = ''; }} /></label>
         </div>
-        <div className="scanner-tip"><Sparkles size={15} /><span>{scanStep === 1 ? 'Stap 1: plaats de hele kaart recht in het kader. We lezen alleen de naamzone; mana value komt van Scryfall.' : 'Stap 2: houd de hele kaart in hetzelfde kader. We lezen alleen de onderste rand met set- en collector number.'}</span></div>
+        <div className="scanner-tip"><Sparkles size={15} /><span>Automatisch scannen: houd de kaart ongeveer 1 seconde stil. De scanner kiest de scherpste opname. Je kunt ook handmatig een foto maken. {scanStep === 1 ? 'Stap 1 leest de naam; mana value komt van Scryfall.' : 'Stap 2 leest set- en collector number.'}</span></div>
       </div>
 
       <div className="scanner-match-panel">
         <div className="panel-heading"><div><span className="eyebrow">02 / TWO-STEP RECOGNITION</span><h3>Kaart herkennen</h3></div><span className="step-number">0{scanStep}</span></div>
         <div className="scan-step-switcher">
-          <button type="button" className={`scan-step-tab ${scanStep === 1 ? 'active' : nameCandidates.length ? 'complete' : ''}`} onClick={() => { setScanStep(1); setError(''); }}>
+          <button type="button" className={`scan-step-tab ${scanStep === 1 ? 'active' : nameCandidates.length ? 'complete' : ''}`} onClick={() => { setScanStep(1); autoCaptureArmedRef.current = true; stableSinceRef.current = null; lastQuadRef.current = null; setError(''); }}>
             <span className="scan-step-index">{nameCandidates.length ? <Check size={14} /> : '1'}</span><span><b>Scan naam</b><small>Naam + mana value</small></span>
           </button>
-          <button type="button" className={`scan-step-tab ${scanStep === 2 ? 'active' : ''}`} disabled={!nameCandidates.length} onClick={() => { setScanStep(2); setError(''); }}>
+          <button type="button" className={`scan-step-tab ${scanStep === 2 ? 'active' : ''}`} disabled={!nameCandidates.length} onClick={() => { setScanStep(2); autoCaptureArmedRef.current = true; stableSinceRef.current = null; lastQuadRef.current = null; setError(''); }}>
             <span className="scan-step-index">2</span><span><b>Scan set / nummer</b><small>Exacte uitgave</small></span>
           </button>
         </div>
@@ -831,7 +864,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
         </> : <>
           <div className="scan-stage-card-summary">
             <div><span className="eyebrow">STAP 1 BEVESTIGD</span><b>{nameCandidates[0]?.name || cardName}</b><small>{nameCandidates[0]?.mana_cost || 'No mana cost'} · Mana value {nameCandidates[0]?.mana_value ?? '—'}</small></div>
-            <button type="button" className="text-action" onClick={() => { setScanStep(1); setError(''); }}>Wijzig naam</button>
+            <button type="button" className="text-action" onClick={() => { setScanStep(1); autoCaptureArmedRef.current = true; stableSinceRef.current = null; lastQuadRef.current = null; setError(''); }}>Wijzig naam</button>
           </div>
           <form className="identify-form" onSubmit={searchPrintings}>
             <label>2. Scan het collector number<input value={collectorNumber} onChange={(event) => setCollectorNumber(event.target.value)} placeholder="e.g. 123 or 123/280" required /></label>

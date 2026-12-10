@@ -116,16 +116,48 @@ function findCardBounds(canvas: HTMLCanvasElement): Bounds | null {
   return best;
 }
 
+function rotateCanvas90(source: HTMLCanvasElement): HTMLCanvasElement {
+  const rotated = document.createElement('canvas');
+  rotated.width = source.height;
+  rotated.height = source.width;
+  const context = rotated.getContext('2d');
+  if (!context) throw new Error('Afbeelding kon niet worden gedraaid.');
+  context.translate(rotated.width, 0);
+  context.rotate(Math.PI / 2);
+  context.drawImage(source, 0, 0);
+  return rotated;
+}
+
+/** Try portrait and quarter-turned views so a sideways card can still be found. */
+function findCardBoundsAnyRotation(canvas: HTMLCanvasElement): { bounds: Bounds; rotated: boolean } | null {
+  const portrait = findCardBounds(canvas);
+  let turned: Bounds | null = null;
+  try { turned = findCardBounds(rotateCanvas90(canvas)); } catch { /* portrait pass remains usable */ }
+  if (!portrait && !turned) return null;
+  if (turned && (!portrait || turned.confidence > portrait.confidence + 0.035)) return { bounds: turned, rotated: true };
+  return portrait ? { bounds: portrait, rotated: false } : null;
+}
+
 export async function detectCardInVideo(video: HTMLVideoElement): Promise<CardQuad | null> {
   if (!video.videoWidth || !video.videoHeight || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return null;
   try {
     const { canvas, scale } = makeSample(video, video.videoWidth, video.videoHeight, PREVIEW_SAMPLE_MAX);
-    const bounds = findCardBounds(canvas);
-    if (!bounds) return null;
-    const left = bounds.x / scale;
-    const top = bounds.y / scale;
-    const right = (bounds.x + bounds.width) / scale;
-    const bottom = (bounds.y + bounds.height) / scale;
+    const found = findCardBoundsAnyRotation(canvas);
+    if (!found) return null;
+    const bounds = found.bounds;
+    let left: number, top: number, right: number, bottom: number;
+    if (found.rotated) {
+      // Inverse mapping from the clockwise-rotated preview back to video pixels.
+      left = bounds.y / scale;
+      top = (canvas.height - bounds.x - bounds.width) / scale;
+      right = (bounds.y + bounds.height) / scale;
+      bottom = (canvas.height - bounds.x) / scale;
+    } else {
+      left = bounds.x / scale;
+      top = bounds.y / scale;
+      right = (bounds.x + bounds.width) / scale;
+      bottom = (bounds.y + bounds.height) / scale;
+    }
     return {
       points: [
         { x: left, y: top },
@@ -227,7 +259,11 @@ export async function prepareCardImage(input: Blob): Promise<PreparedCardImage> 
     sourceContext.drawImage(bitmap, 0, 0);
 
     const { canvas: sample, scale } = makeSample(source, source.width, source.height, PREPARE_SAMPLE_MAX);
-    const bounds = findCardBounds(sample);
+    const found = findCardBoundsAnyRotation(sample);
+    const bounds = found?.bounds || null;
+    // Work on a quarter-turned source when that produced the stronger card match.
+    const orientedSource = found?.rotated ? rotateCanvas90(source) : source;
+    const orientedScale = scale;
     let working: HTMLCanvasElement;
     let detected = false;
     let confidence = 0;
@@ -235,10 +271,10 @@ export async function prepareCardImage(input: Blob): Promise<PreparedCardImage> 
     if (bounds && bounds.confidence >= 0.20) {
       const marginX = bounds.width * 0.012;
       const marginY = bounds.height * 0.009;
-      const sx = Math.max(0, (bounds.x - marginX) / scale);
-      const sy = Math.max(0, (bounds.y - marginY) / scale);
-      const sw = Math.min(source.width - sx, (bounds.width + marginX * 2) / scale);
-      const sh = Math.min(source.height - sy, (bounds.height + marginY * 2) / scale);
+      const sx = Math.max(0, (bounds.x - marginX) / orientedScale);
+      const sy = Math.max(0, (bounds.y - marginY) / orientedScale);
+      const sw = Math.min(orientedSource.width - sx, (bounds.width + marginX * 2) / orientedScale);
+      const sh = Math.min(orientedSource.height - sy, (bounds.height + marginY * 2) / orientedScale);
       const output = document.createElement('canvas');
       output.width = 744;
       output.height = 1040;
@@ -246,12 +282,12 @@ export async function prepareCardImage(input: Blob): Promise<PreparedCardImage> 
       if (!outputContext) throw new Error('Kaartuitsnede kon niet worden aangemaakt.');
       outputContext.imageSmoothingEnabled = true;
       outputContext.imageSmoothingQuality = 'high';
-      outputContext.drawImage(source, sx, sy, sw, sh, 0, 0, output.width, output.height);
+      outputContext.drawImage(orientedSource, sx, sy, sw, sh, 0, 0, output.width, output.height);
       working = output;
       detected = true;
       confidence = bounds.confidence;
     } else {
-      working = centerCardCrop(source);
+      working = centerCardCrop(orientedSource);
     }
 
     const sharpness = sharpnessScore(working);
