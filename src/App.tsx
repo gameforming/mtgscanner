@@ -523,37 +523,67 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     setSearching(true); setError(''); setMatches([]); setSelected(null); setLiveCard(null);
     try {
       const quoted = clean.replaceAll('"', '');
-      let result: { data: CardRecord[] };
+      const normalized = (value: string) => value.toLocaleLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+      let exact: CardRecord[] = [];
+      // 1) Exact title lookup is fastest and protects full multi-word names.
       try {
-        result = await searchCards(`!"${quoted}"`);
-      } catch {
-        result = await searchCards(clean);
-      }
-      let exact = result.data.filter((card) => card.name.toLocaleLowerCase() === clean.toLocaleLowerCase());
+        const exactResult = await searchCards(`!"${quoted}"`);
+        exact = exactResult.data.filter((card) => normalized(card.name) === normalized(clean));
+      } catch { /* continue with the recovery ladder */ }
+
+      // 2) Scryfall autocomplete is a card-name dictionary, not a generic
+      // language model. It can complete an OCR-truncated prefix such as Dain.
       if (!exact.length) {
-        result = await searchCards(clean);
-        exact = result.data.filter((card) => card.name.toLocaleLowerCase() === clean.toLocaleLowerCase());
+        const suggestions = await getCardSuggestions(clean).catch(() => [] as string[]);
+        const prefixMatches = suggestions
+          .filter((suggestion) => normalized(suggestion).startsWith(normalized(clean)))
+          .sort((a, b) => a.length - b.length);
+        for (const suggestion of [...prefixMatches, ...suggestions].filter((value, index, all) => all.indexOf(value) === index).slice(0, 8)) {
+          const candidateResult = await searchCards(`!"${suggestion.replaceAll('"', '')}"`).catch(() => ({ data: [] as CardRecord[] }));
+          const candidateCards = candidateResult.data.filter((card) => normalized(card.name) === normalized(suggestion));
+          if (candidateCards.length) { exact = candidateCards; break; }
+        }
       }
-      // OCR often confuses a few letters. Ask Scryfall for typo-tolerant
-      // suggestions, then resolve the canonical card name before rejecting it.
+
+      // 3) Search only the name field for partial OCR fragments. This catches
+      // first-word reads ("Dain") that autocomplete may not return on its own.
+      if (!exact.length && !/[():]/.test(clean)) {
+        const partial = await searchCards(`name:${clean}`).catch(() => ({ data: [] as CardRecord[] }));
+        const needle = normalized(clean);
+        const partialNames = [...new Set(partial.data
+          .filter((card) => normalized(card.name).startsWith(needle) || normalized(card.name).split(' ')[0] === needle)
+          .map((card) => card.name))];
+        if (partialNames.length === 1) {
+          exact = partial.data.filter((card) => normalized(card.name) === normalized(partialNames[0]));
+        } else if (partialNames.length > 1) {
+          // Prefer the candidate with the closest title length; don't silently
+          // choose a different card when the OCR fragment is ambiguous.
+          const ranked = partialNames.sort((a, b) => Math.abs(a.length - clean.length) - Math.abs(b.length - clean.length));
+          const bestLength = Math.abs(ranked[0].length - clean.length);
+          const tied = ranked.filter((candidate) => Math.abs(candidate.length - clean.length) === bestLength);
+          if (tied.length === 1) exact = partial.data.filter((card) => normalized(card.name) === normalized(tied[0]));
+        }
+      }
+
+      // 4) Last-resort fuzzy recovery for character-level OCR mistakes.
       if (!exact.length) {
-        const suggestions = await getCardSuggestions(clean);
-        for (const suggestion of suggestions.slice(0, 4)) {
-          const candidateResult = await searchCards(`!"${suggestion.replaceAll('"', '')}"`);
-          const candidateCards = candidateResult.data.filter((card) => card.name.toLocaleLowerCase() === suggestion.toLocaleLowerCase());
+        const suggestions = await getCardSuggestions(clean).catch(() => [] as string[]);
+        for (const suggestion of suggestions.slice(0, 5)) {
+          const candidateResult = await searchCards(`!"${suggestion.replaceAll('"', '')}"`).catch(() => ({ data: [] as CardRecord[] }));
+          const candidateCards = candidateResult.data.filter((card) => normalized(card.name) === normalized(suggestion));
           if (candidateCards.length) { exact = candidateCards; break; }
         }
       }
       if (!exact.length) {
         setNameCandidates([]);
-        setError(`Geen betrouwbare kaartmatch gevonden voor “${clean}”. Kies een suggestie of pas de naam aan.`);
+        setError(`Geen betrouwbare volledige kaartnaam gevonden voor “${clean}”. De scanner heeft mogelijk maar een deel gelezen; scan opnieuw of vul de volledige naam in.`);
         return;
       }
       const unique = [...exact].sort((a, b) => (b.released_at || '').localeCompare(a.released_at || ''));
       setCardName(unique[0].name);
       setNameCandidates(unique.slice(0, 30));
       setScanStep(1);
-      setScanQuality(`Kaartnaam bevestigd · mana value ${unique[0].mana_value ?? 'onbekend'}`);
+      setScanQuality(`Volledige kaartnaam bevestigd · mana value ${unique[0].mana_value ?? 'onbekend'}`);
     } catch (caught) {
       setNameCandidates([]);
       setError(caught instanceof Error ? caught.message : 'Kaartnaam zoeken bij Scryfall is mislukt.');

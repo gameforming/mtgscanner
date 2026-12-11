@@ -1,6 +1,7 @@
 import { prepareCardImage } from './cardVision';
 import { buildEnhancedViews } from './scanEnhance';
 import { chooseOcrConsensus } from './scanConsensus';
+import { bestOcrNameCandidate } from './scanNameRecovery';
 
 export interface ScanQuality { cardDetected: boolean; confidence: number; sharpness: number; }
 export interface CardNameOcrResult extends ScanQuality { text: string; name: string; }
@@ -32,21 +33,8 @@ async function makeOcrVariants(source: Blob, x: number, y: number, width: number
   return buildEnhancedViews(source, { x, y, width, height });
 }
 
-function cleanName(value: string): string {
-  return value.normalize('NFKC').replace(/[|]/g, 'I').replace(/[{}<>()[\]_*~`^=+\\/]/g, ' ')
-    .replace(/[^\p{L}\p{N}',:’&. -]/gu, ' ').replace(/\s{2,}/g, ' ').trim()
-    .replace(/^[\s.,:;\-]+|[\s.,:;\-]+$/g, '');
-}
 function findName(text: string): string {
-  const blacklist = /^(creature|instant|sorcery|artifact|enchantment|legendary|planeswalker|battle|land|illustrated by|artist|copyright|magic the gathering|token|{)/i;
-  const candidates = text.split('\n').map(cleanName).filter(line => /[a-z\p{L}]{2,}/iu.test(line) && line.length >= 3 && line.length <= 56 && !blacklist.test(line));
-  const score = (s: string) => {
-    const letters = (s.match(/[\p{L}]/gu) || []).length;
-    const words = s.split(/\s+/).length;
-    const garbage = (s.match(/[^\p{L}\p{N}'& -]/gu) || []).length;
-    return letters * 2 + Math.min(words, 5) * 3 - garbage * 5 - (/[0-9]{2,}/.test(s) ? 15 : 0);
-  };
-  return candidates.sort((a, b) => score(b) - score(a))[0] || '';
+  return bestOcrNameCandidate(text);
 }
 function findCollectorNumber(text: string): string {
   const normalized = text.replace(/[|]/g, 'I').replace(/[ＯО]/g, '0');
@@ -65,18 +53,22 @@ async function prepare(blob: Blob, onProgress?: (progress: number) => void) {
   activeProgress = progress => onProgress?.(.22 + progress * .72);
   return { result, worker };
 }
-async function recognizeBest(variants: Blob[], worker: OcrWorker, mode: 'name' | 'number', onProgress?: (progress: number) => void) {
+async function recognizeBest(variants: Array<Blob | { blob: Blob; psm?: '6' | '7' | '11' }>, worker: OcrWorker, mode: 'name' | 'number', onProgress?: (progress: number) => void) {
   const votes: Array<{ text: string; confidence: number; value: string; view: number }> = [];
   const started = performance.now();
   await worker.setParameters?.({ tessedit_pageseg_mode: mode === 'name' ? '7' : '6', preserve_interword_spaces: '1', user_defined_dpi: '300' });
-  // Five complementary views; stop at the hard OCR budget so one card cannot stall the scanner.
-  for (let i = 0; i < Math.min(variants.length, 6); i++) {
+  // Complementary crops and segmentation modes; stop at the hard OCR budget.
+  for (let i = 0; i < Math.min(variants.length, 8); i++) {
     if (performance.now() - started > 6200) break;
     try {
+      const variant = variants[i];
+      const blob = variant instanceof Blob ? variant : variant.blob;
+      const psm = variant instanceof Blob ? (mode === 'name' ? '7' : '6') : (variant.psm || (mode === 'name' ? '7' : '6'));
+      await worker.setParameters?.({ tessedit_pageseg_mode: psm, preserve_interword_spaces: '1', user_defined_dpi: '300' });
       const remaining = Math.max(250, 6500 - (performance.now() - started));
       let timeoutId = 0;
       const timeout = new Promise<never>((_, reject) => { timeoutId = window.setTimeout(() => reject(new Error('OCR time budget reached')), remaining); });
-      const result = await Promise.race([worker.recognize(variants[i]), timeout]).finally(() => window.clearTimeout(timeoutId));
+      const result = await Promise.race([worker.recognize(blob), timeout]).finally(() => window.clearTimeout(timeoutId));
       const text = result.data.text || '';
       const value = mode === 'name' ? findName(text) : findCollectorNumber(text);
       const confidence = Number(result.data.confidence || 0) - (text.match(/[{}<>]/g) || []).length * 3;
@@ -85,7 +77,7 @@ async function recognizeBest(variants: Blob[], worker: OcrWorker, mode: 'name' |
       if (performance.now() - started > 6200) break;
       console.info('Een OCR-beeldvariant is overgeslagen.', error);
     }
-    onProgress?.(.3 + ((i + 1) / Math.min(variants.length, 6)) * .66);
+    onProgress?.(.3 + ((i + 1) / Math.min(variants.length, 8)) * .66);
     // One high-confidence candidate is not enough: collect at least two independent views for voting.
   }
   const chosen = chooseOcrConsensus(votes);
@@ -95,11 +87,23 @@ async function recognizeBest(variants: Blob[], worker: OcrWorker, mode: 'name' |
 export async function readCardName(image: Blob, onProgress?: (progress: number) => void): Promise<CardNameOcrResult> {
   const { result, worker } = await prepare(image, onProgress);
   try {
-    const [top, invertedBottom] = await Promise.all([
-      buildEnhancedViews(result.blob, { x: .025, y: .025, width: .91, height: .155 }),
-      buildEnhancedViews(result.blob, { x: .025, y: .82, width: .91, height: .155 }, true),
+    // The title bar is deliberately sampled with several crop heights. Some
+    // frames put descenders/second title words close to the lower edge; a tight
+    // crop can silently turn "Dain Ironfoot" into only "Dain".
+    const [wideTop, upsideDown] = await Promise.all([
+      buildEnhancedViews(result.blob, { x: .012, y: .012, width: .965, height: .225 }),
+      buildEnhancedViews(result.blob, { x: .012, y: .765, width: .965, height: .225 }, true),
     ]);
-    const variants = [...top.slice(0, 3), ...invertedBottom.slice(0, 3)];
+    const variants: Array<{ blob: Blob; psm: '6' | '7' | '11' }> = [
+      { blob: wideTop[0], psm: '7' },
+      { blob: wideTop[1], psm: '6' },
+      { blob: wideTop[2], psm: '11' },
+      { blob: wideTop[3], psm: '6' },
+      { blob: upsideDown[0], psm: '7' },
+      { blob: upsideDown[1], psm: '6' },
+      { blob: upsideDown[2], psm: '11' },
+      { blob: upsideDown[3], psm: '6' },
+    ];
     const best = await recognizeBest(variants, worker, 'name', onProgress);
     onProgress?.(1);
     return { text: best.text, name: best.value, cardDetected: result.detected, confidence: result.confidence, sharpness: result.sharpness };
