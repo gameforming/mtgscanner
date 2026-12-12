@@ -23,6 +23,7 @@ type Tab = 'collection' | 'scan' | 'deck' | 'tools';
 type SortMode = 'recent' | 'name' | 'value' | 'quantity';
 
 const PAGE_SIZE = 60;
+const CARD_LOOKUP_BATCH_SIZE = 75;
 
 const colorOptions = [
   { key: 'W', label: 'White', color: '#f5e9c9' },
@@ -44,16 +45,16 @@ function App() {
   const [collectionRows, setCollectionRows] = useState<CollectionRow[]>([]);
   const [cards, setCards] = useState<CardRecord[]>([]);
   const [loadingCollection, setLoadingCollection] = useState(false);
+  const [collectionLoadStatus, setCollectionLoadStatus] = useState('');
   const [collectionError, setCollectionError] = useState('');
-  const [hasMoreCollection, setHasMoreCollection] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const [collectionPage, setCollectionPage] = useState(1);
   const [collectionStats, setCollectionStats] = useState({ unique_printings: 0, total_quantity: 0 });
   const [searchRows, setSearchRows] = useState<CollectionRow[]>([]);
   const [searchCardRecords, setSearchCardRecords] = useState<CardRecord[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
   const [query, setQuery] = useState('');
   const [colorFilter, setColorFilter] = useState('ALL');
-  const [sortMode, setSortMode] = useState<SortMode>('recent');
+  const [sortMode, setSortMode] = useState<SortMode>('value');
   const [showFilters, setShowFilters] = useState(false);
   const [toast, setToast] = useState('');
 
@@ -80,30 +81,47 @@ function App() {
   const loadCollection = useCallback(async () => {
     if (!supabase || !session?.user?.id) return;
     setLoadingCollection(true);
+    setCollectionLoadStatus('Collectie ophalen…');
     setCollectionError('');
     setQuery('');
+    setCollectionPage(1);
     try {
-      const { data, error } = await supabase
-        .from('collection')
-        .select('scryfall_id, finish, quantity, created_at')
-        .order('created_at', { ascending: false })
-        .range(0, PAGE_SIZE - 1);
-      if (error) throw error;
-      const rows = (data || []) as CollectionRow[];
-      setCollectionRows(rows);
-      setHasMoreCollection(rows.length === PAGE_SIZE);
-      setSearchRows([]);
-      setSearchCardRecords([]);
-      const { data: statsData } = await supabase.rpc('collection_stats');
-      if (statsData && typeof statsData === 'object') {
+      const { data: statsData, error: statsError } = await supabase.rpc('collection_stats');
+      if (!statsError && statsData && typeof statsData === 'object') {
         const stats = statsData as { unique_printings?: number; total_quantity?: number };
         setCollectionStats({ unique_printings: Number(stats.unique_printings || 0), total_quantity: Number(stats.total_quantity || 0) });
       }
+
+      const rows: CollectionRow[] = [];
+      for (let start = 0; ; start += PAGE_SIZE) {
+        setCollectionLoadStatus(`Collectieregels ophalen: ${rows.length.toLocaleString('nl-NL')} geladen…`);
+        const { data, error } = await supabase
+          .from('collection')
+          .select('scryfall_id, finish, quantity, created_at')
+          .order('created_at', { ascending: false })
+          .order('scryfall_id', { ascending: true })
+          .order('finish', { ascending: true })
+          .range(start, start + PAGE_SIZE - 1);
+        if (error) throw error;
+        const batch = (data || []) as CollectionRow[];
+        rows.push(...batch);
+        if (batch.length < PAGE_SIZE) break;
+      }
+      setCollectionRows(rows);
+      setSearchRows([]);
+      setSearchCardRecords([]);
       const ids = [...new Set(rows.map((row) => row.scryfall_id))];
-      setCards(await getCardsByIds(ids));
+      const allCards: CardRecord[] = [];
+      for (let start = 0; start < ids.length; start += CARD_LOOKUP_BATCH_SIZE) {
+        const batchIds = ids.slice(start, start + CARD_LOOKUP_BATCH_SIZE);
+        setCollectionLoadStatus(`Kaartgegevens ophalen: ${Math.min(start + batchIds.length, ids.length).toLocaleString('nl-NL')} / ${ids.length.toLocaleString('nl-NL')}`);
+        allCards.push(...await getCardsByIds(batchIds));
+      }
+      setCards(allCards);
     } catch (error) {
       setCollectionError(error instanceof Error ? error.message : 'Collectie laden is mislukt.');
     } finally {
+      setCollectionLoadStatus('');
       setLoadingCollection(false);
     }
   }, [session?.user?.id]);
@@ -114,38 +132,9 @@ function App() {
       setCollectionRows([]);
       setCards([]);
       setCollectionStats({ unique_printings: 0, total_quantity: 0 });
-      setHasMoreCollection(false);
+      setCollectionPage(1);
     }
   }, [session?.user?.id, loadCollection]);
-
-  const loadMoreCollection = useCallback(async () => {
-    if (!supabase || !hasMoreCollection || loadingMore || searchLoading) return;
-    setLoadingMore(true);
-    setCollectionError('');
-    try {
-      const start = collectionRows.length;
-      const { data, error } = await supabase
-        .from('collection')
-        .select('scryfall_id, finish, quantity, created_at')
-        .order('created_at', { ascending: false })
-        .range(start, start + PAGE_SIZE - 1);
-      if (error) throw error;
-      const rows = (data || []) as CollectionRow[];
-      setCollectionRows((current) => [...current, ...rows]);
-      setHasMoreCollection(rows.length === PAGE_SIZE);
-      const ids = [...new Set(rows.map((row) => row.scryfall_id))];
-      const fetched = await getCardsByIds(ids);
-      setCards((current) => {
-        const merged = new Map(current.map((card) => [card.id, card]));
-        fetched.forEach((card) => merged.set(card.id, card));
-        return [...merged.values()];
-      });
-    } catch (error) {
-      setCollectionError(error instanceof Error ? error.message : 'Meer kaarten laden is mislukt.');
-    } finally {
-      setLoadingMore(false);
-    }
-  }, [hasMoreCollection, loadingMore, searchLoading, collectionRows.length]);
 
   useEffect(() => {
     const term = query.trim();
@@ -270,7 +259,18 @@ function App() {
       if (sortMode === 'value') return (priceFor(b.card, b.row.finish) || 0) * b.row.quantity - (priceFor(a.card, a.row.finish) || 0) * a.row.quantity;
       return (b.row.created_at || '').localeCompare(a.row.created_at || '');
     });
-  }, [collectionItems, query, colorFilter, sortMode]);
+  }, [activeItems, query, colorFilter, sortMode]);
+
+  useEffect(() => {
+    setCollectionPage(1);
+  }, [query, colorFilter, sortMode]);
+
+  const collectionPageCount = Math.max(1, Math.ceil(visibleItems.length / PAGE_SIZE));
+  const activeCollectionPage = Math.min(collectionPage, collectionPageCount);
+  const firstVisibleIndex = (activeCollectionPage - 1) * PAGE_SIZE;
+  const pageItems = visibleItems.slice(firstVisibleIndex, firstVisibleIndex + PAGE_SIZE);
+  const firstNumberedPage = Math.max(1, Math.min(activeCollectionPage - 2, collectionPageCount - 4));
+  const pageNumbers = Array.from({ length: Math.min(5, collectionPageCount) }, (_, index) => firstNumberedPage + index);
 
   const totalQuantity = collectionStats.total_quantity;
   const totalValue = collectionItems.reduce((sum, { row, card }) => sum + (priceFor(card, row.finish) || 0) * row.quantity, 0);
@@ -319,7 +319,7 @@ function App() {
           <div className="quick-stats">
             <div><span className="stat-label">CARDS</span><strong>{totalQuantity.toLocaleString('nl-NL')}</strong></div>
             <div className="stat-divider" />
-            <div><span className="stat-label">PAGE VALUE</span><strong>{euro(totalValue)}</strong></div>
+            <div><span className="stat-label">COLLECTION VALUE</span><strong>{euro(totalValue)}</strong></div>
           </div>
         </section>
 
@@ -346,11 +346,22 @@ function App() {
           </div>}
           {collectionError && <div className="notice error-notice">{collectionError}</div>}
           {!apiConfigured() && <div className="notice">De kaartserver is nog niet gekoppeld. Bekijk de installatie in README.md.</div>}
-          <div className="section-heading"><div><span className="eyebrow">YOUR INVENTORY</span><h2>{searchLoading ? 'Searching…' : visibleItems.length} <span>{query.trim().length >= 2 ? 'matches in your collection' : 'printings on this page'}</span></h2></div><button className="text-action" onClick={() => setTab('scan')}><Plus size={16} /> Add cards</button></div>
-          {loadingCollection ? <div className="loading-grid">Collectie laden…</div> : searchLoading ? <div className="loading-grid">Zoeken in je volledige collectie…</div> : visibleItems.length ? <div className="card-grid">
-            {visibleItems.map(({ row, card }) => <CollectionCard key={`${row.scryfall_id}-${row.finish}`} card={card} row={row} onDelta={changeQuantity} />)}
-          </div> : query.trim().length >= 2 ? <div className="empty-state"><div className="empty-icon"><Search size={25} /></div><h3>No matching cards</h3><p>Deze kaart staat niet in je collectie of de zoekterm levert geen match op.</p></div> : collectionStats.unique_printings === 0 ? <EmptyState onScan={() => setTab('scan')} /> : <div className="empty-state"><h3>No cards on this page</h3><p>Gebruik ‘Load more’ of pas je filters aan.</p></div>}
-          {!searchLoading && query.trim().length < 2 && hasMoreCollection && <div className="load-more-wrap"><button className="secondary-button load-more-button" onClick={() => void loadMoreCollection()} disabled={loadingMore}>{loadingMore ? 'Loading…' : 'Load more cards'} <ArrowRight size={15} /></button><span>{collectionRows.length.toLocaleString('nl-NL')} / {collectionStats.unique_printings.toLocaleString('nl-NL')} printings geladen</span></div>}
+          <div className="section-heading"><div><span className="eyebrow">YOUR INVENTORY</span><h2>{searchLoading ? 'Searching…' : visibleItems.length.toLocaleString('nl-NL')} <span>{query.trim().length >= 2 ? 'matches in your collection' : 'printings in your collection'}</span></h2></div><button className="text-action" onClick={() => setTab('scan')}><Plus size={16} /> Add cards</button></div>
+          {loadingCollection ? <div className="loading-grid">{collectionLoadStatus || 'Collectie laden…'}</div> : searchLoading ? <div className="loading-grid">Zoeken in je volledige collectie…</div> : pageItems.length ? <div className="card-grid">
+            {pageItems.map(({ row, card }) => <CollectionCard key={`${row.scryfall_id}-${row.finish}`} card={card} row={row} onDelta={changeQuantity} />)}
+          </div> : query.trim().length >= 2 ? <div className="empty-state"><div className="empty-icon"><Search size={25} /></div><h3>No matching cards</h3><p>Deze kaart staat niet in je collectie of de zoekterm levert geen match op.</p></div> : collectionStats.unique_printings === 0 ? <EmptyState onScan={() => setTab('scan')} /> : <div className="empty-state"><h3>No cards match these filters</h3><p>Pas je zoekterm of kleurfilter aan.</p></div>}
+          {!loadingCollection && !searchLoading && visibleItems.length > PAGE_SIZE && <div className="pagination-wrap">
+            <span>Toont {firstVisibleIndex + 1}–{Math.min(firstVisibleIndex + PAGE_SIZE, visibleItems.length)} van {visibleItems.length.toLocaleString('nl-NL')} kaarten · pagina {activeCollectionPage} / {collectionPageCount}</span>
+            <div className="pagination-controls" aria-label="Collectiepagina's">
+              <button className="secondary-button" type="button" title="Eerste pagina" aria-label="Eerste pagina" onClick={() => setCollectionPage(1)} disabled={activeCollectionPage === 1}>«</button>
+              <button className="secondary-button" type="button" title="Vorige pagina" aria-label="Vorige pagina" onClick={() => setCollectionPage(activeCollectionPage - 1)} disabled={activeCollectionPage === 1}>‹</button>
+              {pageNumbers[0] > 1 && <span className="pagination-ellipsis">…</span>}
+              {pageNumbers.map((pageNumber) => <button key={pageNumber} className="secondary-button" type="button" aria-current={pageNumber === activeCollectionPage ? 'page' : undefined} onClick={() => setCollectionPage(pageNumber)}>{pageNumber}</button>)}
+              {pageNumbers[pageNumbers.length - 1] < collectionPageCount && <span className="pagination-ellipsis">…</span>}
+              <button className="secondary-button" type="button" title="Volgende pagina" aria-label="Volgende pagina" onClick={() => setCollectionPage(activeCollectionPage + 1)} disabled={activeCollectionPage === collectionPageCount}>›</button>
+              <button className="secondary-button" type="button" title="Laatste pagina" aria-label="Laatste pagina" onClick={() => setCollectionPage(collectionPageCount)} disabled={activeCollectionPage === collectionPageCount}>»</button>
+            </div>
+          </div>}
           <div className="catalog-footnote">Prijzen zijn Scryfall-marktindicaties; de beschikbaarheid en actualiteit hangen af van de onderliggende marketplace-data.</div>
         </section>}
 
