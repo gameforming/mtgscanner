@@ -1,0 +1,19 @@
+Deze map bevat de bestanden voor de GitHub-update.
+Gebruik de instructies in ../LEES-MIJ-EERST.txt.
+
+Vervangen:
+  package.json
+  vite.config.ts
+  src/App.tsx
+  src/styles.css
+  src/lib/scan.ts
+  src/lib/scanPipeline.ts
+
+Nieuw toevoegen:
+  src/lib/paddleOcrEngine.ts
+  scripts/prepare-ocr-assets.mjs
+
+De twee .tar-modelarchieven horen afzonderlijk in de bestaande repository onder:
+  public/models/PP-OCRv6_small_det.tar
+  public/models/PP-OCRv6_small_rec.tar
+Ze zitten niet in deze update-ZIP.
