@@ -8,7 +8,7 @@ import {
 import { apiConfigured, euro, getCardsByIds, getCardSuggestions, priceFor, resolvePrint, searchCards } from './lib/api';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import CardSearchInput from './lib/CardSearchInput';
-import { warmupCardOcr } from './lib/scan';
+import { getCardOcrStatus, subscribeCardOcrStatus, warmupCardOcr } from './lib/scan';
 import { processScanImage, type ScanNameOption } from './lib/scanPipeline';
 import { normalizeCardName, rankCardNames, scoreCardName } from './lib/scanMatch';
 import { ScanJobQueue } from './lib/scanJobQueue';
@@ -469,6 +469,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
   const [scanJobs, setScanJobs] = useState<ScanInboxJob[]>([]);
   const [savingQueue, setSavingQueue] = useState(false);
   const [manualMessage, setManualMessage] = useState('');
+  const [ocrStatus, setOcrStatus] = useState(getCardOcrStatus());
 
   function updateJobs(updater: (current: ScanInboxJob[]) => ScanInboxJob[]) {
     setScanJobs((current) => {
@@ -486,9 +487,11 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
   function getJob(id: string) { return jobsRef.current.find((job) => job.id === id); }
 
   useEffect(() => {
+    const unsubscribeOcr = subscribeCardOcrStatus(setOcrStatus);
     mountedRef.current = true;
     queueRef.current = new ScanJobQueue(2);
     return () => {
+      unsubscribeOcr();
       mountedRef.current = false;
       queueRef.current?.dispose();
       streamRef.current?.getTracks().forEach((track) => track.stop());
@@ -548,7 +551,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
           setTorchAvailable(focus.torch);
         });
       }
-      window.setTimeout(() => { void warmupCardOcr().catch((error) => console.info('OCR wordt bij de eerste scan geladen.', error)); }, 500);
+      window.setTimeout(() => { void warmupCardOcr().catch((error) => { console.info('PaddleOCR kon nog niet worden gestart.', error); if (mountedRef.current) setVisionStatus('Camera gereed; lokale OCR-modellen moeten nog worden gecontroleerd.'); }); }, 500);
     } catch (caught) {
       setCameraError(caught instanceof Error && caught.name === 'NotAllowedError'
         ? 'Cameratoegang geweigerd. Geef deze website cameratoestemming in je browserinstellingen.'
@@ -606,7 +609,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
 
       const cancel = queueRef.current?.enqueue(async () => {
         if (!mountedRef.current || !getJob(id)) return;
-        updateJob(id, { status: 'processing', stage: 'OCR-worker gestart', progress: .02 });
+        updateJob(id, { status: 'processing', stage: 'PP-OCRv6 achtergrondanalyse gestart', progress: .02 });
         const startedAt = performance.now();
         try {
           const result = await processScanImage(workingBlob, (progress, stage) => {
@@ -924,7 +927,14 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
   const processingCount = scanJobs.filter((job) => job.status === 'processing' || job.status === 'queued').length;
 
   return <section className="content-section scanner-layout advanced-scanner-layout">
-    <div className="scanner-intro"><span className="eyebrow">MULTI-CAPTURE · PARALLEL OCR · SCRYFALL PRINT MATCH</span><h2>Scan door. Controleer ondertussen.</h2><p>Elke duidelijke kaart wordt direct als tijdelijke foto vastgelegd. Twee achtergrondprocessen lezen namen en nummers, vergelijken volledige Scryfall-namen en zoeken printings zonder de camera stil te zetten.</p></div>
+    <div className="scanner-intro"><span className="eyebrow">MULTI-CAPTURE · PADDLEOCRv6 · SCRYFALL PRINT MATCH</span><h2>Scan door. Controleer ondertussen.</h2><p>Elke duidelijke kaart wordt direct als tijdelijke foto vastgelegd. PP-OCRv6 leest kaartnamen en collector numbers lokaal op je apparaat; Scryfall controleert vervolgens de mogelijke printings.</p></div>
+
+    <div className={`ocr-engine-banner ${ocrStatus.state}`} role="status" aria-live="polite">
+      <div className="ocr-engine-banner-top"><span className="ocr-engine-dot" /><strong>PP-OCRv6 Small · lokale AI-herkenning</strong><span className="ocr-engine-state">{ocrStatus.state === 'ready' ? 'ACTIEF' : ocrStatus.state === 'fallback' ? 'COMPATIBILITEITSMODUS' : ocrStatus.state === 'downloading' ? 'MODELLEN LADEN' : ocrStatus.state === 'initializing' ? 'INITIALISEREN' : ocrStatus.state === 'error' ? 'CONTROLE NODIG' : 'NOG NIET GELADEN'}</span></div>
+      <p>{ocrStatus.message}</p>
+      {(ocrStatus.state === 'downloading' || ocrStatus.state === 'initializing' || ocrStatus.state === 'fallback') && <div className="ocr-engine-progress"><span style={{ width: `${ocrStatus.progress}%` }} /></div>}
+      {ocrStatus.state === 'error' && <button type="button" className="text-action" onClick={() => void warmupCardOcr().catch(() => undefined)}>Modellen opnieuw laden</button>}
+    </div>
 
     <div className="scanner-columns advanced-scanner-columns">
       <div className="scanner-capture-panel">
@@ -949,7 +959,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
           <div><strong>{readyCount}</strong><span>klaar voor collectie</span></div>
         </div>
         <div className="scan-engine-list">
-          <div><i className="engine-dot active" /><span><b>OCR-worker pool</b><small>Tot 2 scanjobs tegelijk; zwakke apparaten schakelen OCR terug</small></span></div>
+          <div><i className="engine-dot active" /><span><b>PP-OCRv6 Small worker</b><small>Lokale tekstdetectie en tekstherkenning via ONNX Runtime Web</small></span></div>
           <div><i className="engine-dot active" /><span><b>Naamherstel</b><small>Typfouten, gedeeltelijke namen en volledige titelvergelijking</small></span></div>
           <div><i className="engine-dot active" /><span><b>Printing match</b><small>Set, collector number, taal en exacte Scryfall-ID</small></span></div>
           <div><i className="engine-dot" /><span><b>Batch-opslag</b><small>Pas na jouw controle worden kaarten aan je collectie toegevoegd</small></span></div>
@@ -1021,7 +1031,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
         })}
       </div>}
     </div>
-    <div className="catalog-footnote">Kaartfoto's worden alleen tijdelijk in het browsergeheugen verwerkt. De collectie bewaart de Scryfall-ID, finish en hoeveelheid. Twee OCR-workers zijn het maximum; zwakkere apparaten gebruiken automatisch één worker om geheugen te sparen.</div>
+    <div className="catalog-footnote">Kaartfoto's worden alleen tijdelijk in het browsergeheugen verwerkt. De collectie bewaart de Scryfall-ID, finish en hoeveelheid. PP-OCRv6 draait lokaal in een achtergrond-worker; als de browser dat niet ondersteunt, schakelt MTGScanner over naar compatibiliteitsmodus.</div>
   </section>;
 }
 

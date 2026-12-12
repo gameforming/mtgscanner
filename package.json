@@ -1,13 +1,15 @@
 {
   "name": "manavault-mtg-scanner",
   "private": true,
-  "version": "0.3.1",
+  "version": "0.4.0",
   "type": "module",
   "engines": {
     "node": ">=20"
   },
   "scripts": {
+    "predev": "node scripts/prepare-ocr-assets.mjs",
     "dev": "concurrently -k -n api,web \"node server.js\" \"vite --host 0.0.0.0\"",
+    "prebuild": "node scripts/prepare-ocr-assets.mjs",
     "build": "tsc -b && vite build",
     "start": "node server.js",
     "preview": "vite preview"
@@ -18,7 +20,8 @@
     "lucide-react": "^0.468.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "tesseract.js": "^5.1.1"
+    "@paddleocr/paddleocr-js": "0.4.2",
+    "onnxruntime-web": "^1.22.0"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
