@@ -1,5 +1,5 @@
 import { getCardSuggestions, resolvePrint, searchCards } from './api';
-import { readCardName, readCardNumber } from './scan';
+import { readCardFields } from './scan';
 import { normalizeCardName, rankCardNames, scoreCardName } from './scanMatch';
 import type { CardRecord } from '../types';
 
@@ -42,9 +42,9 @@ export async function processScanImage(
   const started = performance.now();
   const notices: string[] = [];
   onProgress?.(.03, 'Foto voorbereiden en kaartkader corrigeren');
-  const nameResult = await readCardName(image, (progress) => onProgress?.(.06 + progress * .34, 'PP-OCRv6 leest meerdere titeluitsneden en schaduwvarianten'));
-  onProgress?.(.42, 'Set- en collectorregel uitlezen');
-  const numberResult = await readCardNumber(image, (progress) => onProgress?.(.42 + progress * .25, 'PP-OCRv6 leest collector number uit meerdere voettekstvarianten'));
+  const { nameResult, numberResult } = await readCardFields(image, (progress, stage) => {
+    onProgress?.(.05 + progress * .58, stage);
+  });
 
   const ocrName = nameResult.name.trim();
   const collectorNumber = numberResult.collectorNumber.trim();

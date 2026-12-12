@@ -255,3 +255,14 @@
 }
 @media(max-width:850px){.scan-queue-actions .scan-approve-all{white-space:normal}}
 @media(max-width:600px){.scan-inbox-heading .scan-queue-actions{display:flex;flex-direction:column;align-items:stretch}.scan-inbox-heading .scan-queue-actions>button{width:100%;justify-content:center}.scan-engine-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+/* v0.4.3: visible capture confirmation and recoverable background scans. */
+.camera-capture-toast{position:absolute;z-index:6;left:50%;bottom:14px;transform:translateX(-50%);display:flex;align-items:center;gap:8px;max-width:calc(100% - 24px);padding:10px 14px;border:1px solid rgba(117,217,156,.46);border-radius:999px;background:rgba(13,25,22,.94);box-shadow:0 10px 28px rgba(0,0,0,.32);color:#b3f0c7;font-size:11px;font-weight:650;line-height:1.3;text-align:center;backdrop-filter:blur(10px);animation:capture-toast-in .18s ease-out}
+.camera-capture-toast svg{flex:0 0 auto}
+@keyframes capture-toast-in{from{opacity:0;transform:translate(-50%,7px)}to{opacity:1;transform:translate(-50%,0)}}
+.scan-job-progress.waiting>div b{color:#e4c47f;letter-spacing:.08em}
+.scan-job-progress.waiting>i>span{width:24%!important;background:linear-gradient(90deg,#7e6ac2,#d7b86d);animation:scan-wait-pulse 1.4s ease-in-out infinite alternate}
+@keyframes scan-wait-pulse{from{opacity:.45}to{opacity:1}}
+.scan-error-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.scan-error-actions .secondary-button{min-height:32px;padding:0 10px;font-size:9px}
+.scan-error-actions .text-action{font-size:9px}

@@ -70,6 +70,10 @@ type PredictionItem = { request: PredictionRequest; index: number; image: Blob }
 const pendingPredictions: PredictionRequest[] = [];
 const PREDICTION_BATCH_WINDOW_MS = 18;
 const PREDICTION_BATCH_MAX_IMAGES = 12;
+const ENGINE_INIT_TIMEOUT_MS = 120_000;
+const PREDICTION_TIMEOUT_MS = 90_000;
+const ENGINE_DISPOSE_TIMEOUT_MS = 5_000;
+let engineGeneration = 0;
 let predictionFlushTimer: number | null = null;
 let predictionFlushRunning = false;
 const listeners = new Set<(next: PaddleOcrStatus) => void>();
@@ -87,6 +91,32 @@ export function subscribeCardOcrStatus(listener: (next: PaddleOcrStatus) => void
   listeners.add(listener);
   listener(status);
   return () => listeners.delete(listener);
+}
+
+class OcrTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OcrTimeoutError';
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new OcrTimeoutError(message)), timeoutMs);
+    promise.then(
+      (value) => { window.clearTimeout(timer); resolve(value); },
+      (error) => { window.clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
+async function disposeEngine(engine: PaddleEngine | null): Promise<void> {
+  if (!engine) return;
+  try {
+    await withTimeout(Promise.resolve(engine.dispose()), ENGINE_DISPOSE_TIMEOUT_MS, 'OCR-worker afsluiten duurde te lang.');
+  } catch (error) {
+    console.warn('OCR-worker kon niet netjes worden afgesloten.', error);
+  }
 }
 
 function tarString(bytes: Uint8Array, start: number, length: number): string {
@@ -199,20 +229,29 @@ async function getModelBlob(model: typeof MODELS[number], cache: Cache | null): 
   }
 
   publish({ state: 'downloading', progress: model.progressStart, message: `${model.name}: downloaden vanaf je eigen Render-site…` });
-  const response = await fetch(absoluteUrl, { credentials: 'same-origin', cache: 'no-cache' });
-  if (!response.ok) {
-    throw new Error(`Modelbestand niet gevonden: ${model.url} (HTTP ${response.status}). Upload ${model.name}.tar naar public/models op GitHub.`);
-  }
-  const blob = await blobFromResponse(response, model.progressStart, model.progressSpan, model.name);
-  if (blob.size < model.minBytes) {
-    throw new Error(`${model.name}: download is slechts ${(blob.size / 1024).toFixed(0)} KB. Waarschijnlijk is niet het echte TAR-modelbestand geleverd.`);
-  }
-  await validateModelTar(blob, model.name);
+  const controller = new AbortController();
+  const downloadTimer = window.setTimeout(() => controller.abort(), 90_000);
+  try {
+    const response = await fetch(absoluteUrl, { credentials: 'same-origin', cache: 'no-cache', signal: controller.signal });
+    if (!response.ok) {
+      throw new Error(`Modelbestand niet gevonden: ${model.url} (HTTP ${response.status}). Upload ${model.name}.tar naar public/models op GitHub.`);
+    }
+    const blob = await blobFromResponse(response, model.progressStart, model.progressSpan, model.name);
+    if (blob.size < model.minBytes) {
+      throw new Error(`${model.name}: download is slechts ${(blob.size / 1024).toFixed(0)} KB. Waarschijnlijk is niet het echte TAR-modelbestand geleverd.`);
+    }
+    await validateModelTar(blob, model.name);
 
-  if (cache) {
-    try { await cache.put(absoluteUrl, new Response(blob, { headers: { 'Content-Type': 'application/x-tar' } })); } catch { /* Cache quota is optional. */ }
+    if (cache) {
+      try { await cache.put(absoluteUrl, new Response(blob, { headers: { 'Content-Type': 'application/x-tar' } })); } catch { /* Cache quota is optional. */ }
+    }
+    return blob;
+  } catch (error) {
+    if (controller.signal.aborted) throw new OcrTimeoutError(`${model.name}: downloaden duurde langer dan 90 seconden. Controleer je internetverbinding en probeer opnieuw.`);
+    throw error;
+  } finally {
+    window.clearTimeout(downloadTimer);
   }
-  return blob;
 }
 
 async function createEngine(worker: boolean, modelUrls: { det: string; rec: string }): Promise<PaddleEngine> {
@@ -234,7 +273,7 @@ async function createEngine(worker: boolean, modelUrls: { det: string; rec: stri
   });
 }
 
-async function initializeEngine(): Promise<PaddleEngine> {
+async function initializeEngine(generation: number): Promise<PaddleEngine> {
   if (activeEngine) return activeEngine;
   publish({ state: 'downloading', progress: 2, message: 'Lokale OCR-modellen controleren…' });
 
@@ -260,6 +299,10 @@ async function initializeEngine(): Promise<PaddleEngine> {
     }
     // PaddleOCR.create() initializes the pipeline before it resolves. Do not
     // call initialize() a second time: ONNX sessions may otherwise be recreated.
+    if (generation !== engineGeneration) {
+      await disposeEngine(candidate);
+      throw new Error('Deze OCR-initialisatie is vervangen door een nieuwe poging.');
+    }
     activeEngine = candidate;
     URL.revokeObjectURL(detUrl);
     URL.revokeObjectURL(recUrl);
@@ -288,13 +331,29 @@ export function warmupCardOcr(): Promise<void> {
 function ensureEngine(): Promise<PaddleEngine> {
   if (activeEngine) return Promise.resolve(activeEngine);
   if (!enginePromise) {
-    enginePromise = initializeEngine().catch((error) => {
-      enginePromise = null;
+    const generation = engineGeneration;
+    const pending = withTimeout(
+      initializeEngine(generation),
+      ENGINE_INIT_TIMEOUT_MS,
+      'PP-OCRv6 initialiseren duurde langer dan 120 seconden. Controleer de modelbestanden en probeer opnieuw.',
+    ).catch((error) => {
+      if (engineGeneration === generation) engineGeneration += 1;
+      if (enginePromise === pending) enginePromise = null;
       publish({ state: 'error', progress: 0, message: error instanceof Error ? error.message : 'PP-OCRv6 kon niet worden gestart.' });
       throw error;
     });
+    enginePromise = pending;
   }
   return enginePromise;
+}
+
+async function resetEngineAfterTimeout(message: string): Promise<void> {
+  const previous = activeEngine;
+  activeEngine = null;
+  enginePromise = null;
+  engineGeneration += 1;
+  publish({ state: 'error', progress: 0, message });
+  await disposeEngine(previous);
 }
 
 function schedulePredictionFlush() {
@@ -317,7 +376,19 @@ async function flushPredictionRequests() {
 
     for (let cursor = 0; cursor < items.length; cursor += PREDICTION_BATCH_MAX_IMAGES) {
       const chunk = items.slice(cursor, cursor + PREDICTION_BATCH_MAX_IMAGES);
-      const output = await engine.predict(chunk.map((item) => item.image), PREDICT_OPTIONS) as unknown as PaddleOcrImageResult[];
+      let output: PaddleOcrImageResult[];
+      try {
+        output = await withTimeout(
+          engine.predict(chunk.map((item) => item.image), PREDICT_OPTIONS) as Promise<unknown> as Promise<PaddleOcrImageResult[]>,
+          PREDICTION_TIMEOUT_MS,
+          'PP-OCRv6 reageerde 90 seconden niet. De OCR-worker wordt opnieuw gestart; probeer deze foto daarna opnieuw.',
+        );
+      } catch (error) {
+        if (error instanceof OcrTimeoutError) {
+          await resetEngineAfterTimeout(error.message);
+        }
+        throw error;
+      }
       if (output.length !== chunk.length) {
         throw new Error(`OCR-batch gaf ${output.length} resultaten terug voor ${chunk.length} afbeeldingen.`);
       }

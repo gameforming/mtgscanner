@@ -2,14 +2,36 @@ import { prepareCardImage } from './cardVision';
 import { buildEnhancedViews } from './scanEnhance';
 import { chooseOcrConsensus } from './scanConsensus';
 import { bestOcrNameCandidate } from './scanNameRecovery';
-import { getCardOcrStatus, runPaddleOcr, subscribeCardOcrStatus, warmupCardOcr } from './paddleOcrEngine';
+import {
+  getCardOcrStatus,
+  runPaddleOcr,
+  subscribeCardOcrStatus,
+  warmupCardOcr,
+} from './paddleOcrEngine';
 import type { PaddleOcrImageResult } from './paddleOcrEngine';
 
 export { getCardOcrStatus, subscribeCardOcrStatus, warmupCardOcr };
 
-export interface ScanQuality { cardDetected: boolean; confidence: number; sharpness: number; }
-export interface CardNameOcrResult extends ScanQuality { text: string; name: string; }
-export interface CardNumberOcrResult extends ScanQuality { text: string; collectorNumber: string; }
+export interface ScanQuality {
+  cardDetected: boolean;
+  confidence: number;
+  sharpness: number;
+}
+
+export interface CardNameOcrResult extends ScanQuality {
+  text: string;
+  name: string;
+}
+
+export interface CardNumberOcrResult extends ScanQuality {
+  text: string;
+  collectorNumber: string;
+}
+
+export interface CardFieldsOcrResult {
+  nameResult: CardNameOcrResult;
+  numberResult: CardNumberOcrResult;
+}
 
 type OcrVote = { text: string; confidence: number; value: string; view: number };
 
@@ -23,7 +45,9 @@ function findCollectorNumber(text: string): string {
   if (fraction) return fraction[1].toLowerCase();
   const labeled = normalized.match(/(?:collector|number|no\.?|#)\s*[:#]?\s*((?:[a-z]{0,2}-)?\d{1,4}[a-z]?)/i);
   if (labeled) return labeled[1].toLowerCase();
-  return (normalized.match(/\b(?:[a-z]{1,2}-)?\d{1,4}[a-z]?\b/gi) || []).map((value) => value.toLowerCase()).find((value) => !/^19\d{2}$/.test(value) && !/^20[0-3]\d$/.test(value)) || '';
+  return (normalized.match(/\b(?:[a-z]{1,2}-)?\d{1,4}[a-z]?\b/gi) || [])
+    .map((value) => value.toLowerCase())
+    .find((value) => !/^19\d{2}$/.test(value) && !/^20[0-3]\d$/.test(value)) || '';
 }
 
 function orderedText(result: PaddleOcrImageResult): { text: string; confidence: number } {
@@ -43,13 +67,10 @@ function orderedText(result: PaddleOcrImageResult): { text: string; confidence: 
   return { text, confidence };
 }
 
-async function recognizeVariants(
-  variants: Blob[],
+function consensusFor(
+  results: PaddleOcrImageResult[],
   mode: 'name' | 'number',
-  onProgress?: (progress: number) => void,
-): Promise<{ text: string; value: string; confidence: number }> {
-  if (!variants.length) return { text: '', value: '', confidence: 0 };
-  const results = await runPaddleOcr(variants);
+): { text: string; value: string; confidence: number } {
   const votes: OcrVote[] = results.map((result, index) => {
     const parsed = orderedText(result);
     return {
@@ -59,56 +80,90 @@ async function recognizeVariants(
       view: index,
     };
   });
-  onProgress?.(1);
+
   const best = chooseOcrConsensus(votes);
-  const evidence = votes
-    .slice()
+  const evidence = [...votes]
     .sort((a, b) => b.confidence - a.confidence)
     .slice(0, 4)
     .map((vote) => vote.text)
     .filter(Boolean)
     .join('\n');
   const combinedValue = mode === 'name' ? findName(evidence) : findCollectorNumber(evidence);
-  return { text: evidence || best.text, value: combinedValue || best.value, confidence: best.confidence };
+  return {
+    text: evidence || best.text,
+    value: combinedValue || best.value,
+    confidence: best.confidence,
+  };
 }
 
-export async function readCardName(image: Blob, onProgress?: (progress: number) => void): Promise<CardNameOcrResult> {
-  onProgress?.(.04);
+/**
+ * Read title and collector number from one prepared card and one batched
+ * PaddleOCR request. The old flow prepared the image twice and issued two
+ * sequential predictions; this version crops all title/footer variants once
+ * and submits them together to the shared OCR worker.
+ */
+export async function readCardFields(
+  image: Blob,
+  onProgress?: (progress: number, stage: string) => void,
+): Promise<CardFieldsOcrResult> {
+  onProgress?.(0.03, 'Kaartfoto voorbereiden');
   const prepared = await prepareCardImage(image);
-  onProgress?.(.18);
-  const [upright, upsideDown] = await Promise.all([
-    buildEnhancedViews(prepared.blob, { x: .012, y: .012, width: .965, height: .225 }),
-    buildEnhancedViews(prepared.blob, { x: .012, y: .765, width: .965, height: .225 }, true),
+  onProgress?.(0.12, 'Titel en collectorregel uitsnijden');
+
+  // Build title views first, then footer views. This keeps fewer canvases
+  // alive at once on school laptops while still making one combined OCR batch.
+  const [uprightTitle, invertedTitle] = await Promise.all([
+    buildEnhancedViews(prepared.blob, { x: 0.012, y: 0.012, width: 0.965, height: 0.225 }),
+    buildEnhancedViews(prepared.blob, { x: 0.012, y: 0.765, width: 0.965, height: 0.225 }, true),
   ]);
-  // Five complementary views: original/shadow/contrast for the top title,
-  // plus original/shadow for cards presented upside down.
-  const variants = [upright[0], upright[1], upright[2], upsideDown[0], upsideDown[1]];
-  const best = await recognizeVariants(variants, 'name', (progress) => onProgress?.(.2 + progress * .76));
-  return {
-    text: best.text,
-    name: best.value,
+  const [footer, invertedFooter] = await Promise.all([
+    buildEnhancedViews(prepared.blob, { x: 0.015, y: 0.835, width: 0.97, height: 0.155 }),
+    buildEnhancedViews(prepared.blob, { x: 0.015, y: 0.015, width: 0.97, height: 0.155 }, true),
+  ]);
+
+  const titleViews = [uprightTitle[0], uprightTitle[1], uprightTitle[2], invertedTitle[0], invertedTitle[1]];
+  const numberViews = [footer[0], footer[1], footer[2], invertedFooter[0]];
+  const allViews = [...titleViews, ...numberViews];
+  onProgress?.(0.20, 'PP-OCRv6 leest kaartnaam en collector number in één batch');
+
+  const allResults = await runPaddleOcr(allViews);
+  if (allResults.length !== allViews.length) {
+    throw new Error(`OCR gaf ${allResults.length} resultaten terug voor ${allViews.length} beeldvarianten.`);
+  }
+
+  const nameResultRaw = consensusFor(allResults.slice(0, titleViews.length), 'name');
+  const numberResultRaw = consensusFor(allResults.slice(titleViews.length), 'number');
+  onProgress?.(0.90, 'OCR-uitkomsten vergelijken en samenvoegen');
+
+  const common = {
     cardDetected: prepared.detected,
-    confidence: Math.max(0, Math.min(100, best.confidence)),
     sharpness: prepared.sharpness,
   };
+  onProgress?.(1, 'Kaartnaam en collector number uitgelezen');
+
+  return {
+    nameResult: {
+      ...common,
+      text: nameResultRaw.text,
+      name: nameResultRaw.value,
+      confidence: Math.max(0, Math.min(100, nameResultRaw.confidence)),
+    },
+    numberResult: {
+      ...common,
+      text: numberResultRaw.text,
+      collectorNumber: numberResultRaw.value,
+      confidence: Math.max(0, Math.min(100, numberResultRaw.confidence)),
+    },
+  };
+}
+
+// Compatibility exports for any older component that still reads one field.
+export async function readCardName(image: Blob, onProgress?: (progress: number) => void): Promise<CardNameOcrResult> {
+  const result = await readCardFields(image, (progress) => onProgress?.(progress));
+  return result.nameResult;
 }
 
 export async function readCardNumber(image: Blob, onProgress?: (progress: number) => void): Promise<CardNumberOcrResult> {
-  onProgress?.(.04);
-  const prepared = await prepareCardImage(image);
-  onProgress?.(.18);
-  const [bottom, invertedTop] = await Promise.all([
-    buildEnhancedViews(prepared.blob, { x: .015, y: .835, width: .97, height: .155 }),
-    buildEnhancedViews(prepared.blob, { x: .015, y: .015, width: .97, height: .155 }, true),
-  ]);
-  // Three focused footer views keep number reading lighter than full-card OCR.
-  const variants = [bottom[0], bottom[1], bottom[2], invertedTop[0]];
-  const best = await recognizeVariants(variants, 'number', (progress) => onProgress?.(.2 + progress * .76));
-  return {
-    text: best.text,
-    collectorNumber: best.value,
-    cardDetected: prepared.detected,
-    confidence: Math.max(0, Math.min(100, best.confidence)),
-    sharpness: prepared.sharpness,
-  };
+  const result = await readCardFields(image, (progress) => onProgress?.(progress));
+  return result.numberResult;
 }

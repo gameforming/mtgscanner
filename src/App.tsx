@@ -3,7 +3,7 @@ import type { FormEvent, ReactNode, TouchEvent } from 'react';
 import {
   ArrowDownUp, ArrowLeft, ArrowRight, BarChart3, Camera, Check, ChevronDown,
   CircleHelp, ClipboardList, Layers3, LogOut, Minus, Plus, Search, Settings2,
-  ShieldCheck, Sparkles, Upload, Wallet, X, ScanLine, Library, SlidersHorizontal, Clock3, Trash2,
+  ShieldCheck, Sparkles, Upload, Wallet, X, ScanLine, Library, SlidersHorizontal, Clock3, Trash2, RotateCcw,
 } from 'lucide-react';
 import { apiConfigured, euro, getCardsByIds, getCardSuggestions, priceFor, resolvePrint, searchCards } from './lib/api';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
@@ -442,6 +442,16 @@ interface ScanInboxJob {
 
 const MAX_INBOX_JOBS = 18;
 
+function withScanTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(message)), timeoutMs);
+    promise.then(
+      (value) => { window.clearTimeout(timer); resolve(value); },
+      (error) => { window.clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
 function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRecord; finish: Finish }>) => Promise<boolean> }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
@@ -456,6 +466,8 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
   const queueRef = useRef<ScanJobQueue | null>(null);
   const jobsRef = useRef<ScanInboxJob[]>([]);
   const cancelQueuedRef = useRef<Map<string, () => void>>(new Map());
+  const photoBlobsRef = useRef<Map<string, Blob>>(new Map());
+  const captureToastTimerRef = useRef<number | null>(null);
   const touchStartRef = useRef<{ id: string; x: number; y: number } | null>(null);
   const mountedRef = useRef(true);
   const [cameraError, setCameraError] = useState('');
@@ -469,14 +481,16 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
   const [scanJobs, setScanJobs] = useState<ScanInboxJob[]>([]);
   const [savingQueue, setSavingQueue] = useState(false);
   const [manualMessage, setManualMessage] = useState('');
+  const [captureToast, setCaptureToast] = useState('');
   const [ocrStatus, setOcrStatus] = useState(getCardOcrStatus());
 
+  // Keep the ref in sync immediately. React may defer functional state updaters
+  // until a later render; the queue starts in the same event, so reading the
+  // ref immediately after setState used to make every task exit at 0%.
   function updateJobs(updater: (current: ScanInboxJob[]) => ScanInboxJob[]) {
-    setScanJobs((current) => {
-      const next = updater(current);
-      jobsRef.current = next;
-      return next;
-    });
+    const next = updater(jobsRef.current);
+    jobsRef.current = next;
+    setScanJobs(next);
   }
   function updateJob(id: string, patch: Partial<ScanInboxJob> | ((job: ScanInboxJob) => ScanInboxJob)) {
     updateJobs((current) => current.map((job) => {
@@ -495,7 +509,9 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
       mountedRef.current = false;
       queueRef.current?.dispose();
       streamRef.current?.getTracks().forEach((track) => track.stop());
+      if (captureToastTimerRef.current !== null) window.clearTimeout(captureToastTimerRef.current);
       jobsRef.current.forEach((job) => URL.revokeObjectURL(job.previewUrl));
+      photoBlobsRef.current.clear();
     };
   }, []);
 
@@ -560,6 +576,94 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     }
   }
 
+  function showCaptureToast(message: string) {
+    setCaptureToast(message);
+    if (captureToastTimerRef.current !== null) window.clearTimeout(captureToastTimerRef.current);
+    captureToastTimerRef.current = window.setTimeout(() => {
+      setCaptureToast('');
+      captureToastTimerRef.current = null;
+    }, 2300);
+  }
+
+  function scheduleScanJob(id: string, sourceBlob: Blob) {
+    const queue = queueRef.current;
+    if (!queue) {
+      updateJob(id, { status: 'error', stage: 'Scanwachtrij niet beschikbaar', progress: 0, message: 'De scanverwerker is niet gestart. Herlaad de scanner en probeer opnieuw.' });
+      return;
+    }
+
+    updateJob(id, { status: 'queued', progress: 0, stage: 'Wacht op één van de vijf scanplaatsen', message: '' });
+    const cancel = queue.enqueue(async () => {
+      if (!mountedRef.current || !getJob(id)) return;
+      const startedAt = performance.now();
+      updateJob(id, { status: 'processing', stage: 'Scan gestart — foto voorbereiden', progress: 0.02, message: '', elapsedMs: 0 });
+      let workingBlob = sourceBlob;
+      try {
+        try {
+          workingBlob = await withScanTimeout(
+            normalizeScanImage(sourceBlob),
+            20000,
+            'Foto voorbereiden duurde te lang. Probeer de foto opnieuw.',
+          );
+        } catch (error) {
+          if (error instanceof Error && error.message.includes('duurde te lang')) throw error;
+          console.info('Originele scanfoto wordt gebruikt; optimaliseren is overgeslagen.', error);
+        }
+        if (!mountedRef.current || !getJob(id)) return;
+
+        updateJob(id, { stage: 'Foto klaar — kleine controleminiatuur maken', progress: 0.08 });
+        const thumbnail = await withScanTimeout(
+          createScanThumbnail(workingBlob).catch(() => workingBlob),
+          12000,
+          'De voorbeeldfoto maken duurde te lang. Je kunt deze scan opnieuw proberen.',
+        );
+        const thumbnailUrl = URL.createObjectURL(thumbnail);
+        const currentPreviewUrl = getJob(id)?.previewUrl;
+        if (!mountedRef.current || !getJob(id)) {
+          URL.revokeObjectURL(thumbnailUrl);
+          return;
+        }
+        if (currentPreviewUrl) URL.revokeObjectURL(currentPreviewUrl);
+        updateJob(id, { previewUrl: thumbnailUrl, stage: 'Foto klaar — lokale OCR-worker wordt gebruikt', progress: 0.12 });
+
+        const result = await withScanTimeout(
+          processScanImage(workingBlob, (progress, stage) => {
+            const current = getJob(id);
+            if (!mountedRef.current || !current || current.status !== 'processing') return;
+            const safeProgress = Math.max(0.12, Math.min(0.98, progress));
+            updateJob(id, (job) => ({
+              ...job,
+              progress: Math.max(job.progress, safeProgress),
+              stage,
+              elapsedMs: performance.now() - startedAt,
+            }));
+          }),
+          150000,
+          'Deze scan reageerde niet binnen 150 seconden. Controleer de OCR-modelstatus en probeer opnieuw.',
+        );
+        if (!mountedRef.current || !getJob(id)) return;
+        photoBlobsRef.current.delete(id);
+        updateJob(id, {
+          status: 'review', progress: 1, stage: 'Analyse afgerond — controleer de match',
+          recognizedName: result.recognizedName, selectedName: result.options[0]?.name || result.recognizedName,
+          collectorNumber: result.collectorNumber, nameText: result.nameText, numberText: result.numberText,
+          options: result.options, printings: result.printings, sharpness: result.sharpness,
+          nameConfidence: result.nameConfidence, elapsedMs: result.elapsedMs || performance.now() - startedAt,
+          message: result.notices.join(' '), activeStep: 1,
+        });
+      } catch (caught) {
+        if (mountedRef.current && getJob(id)) updateJob(id, {
+          status: 'error', stage: 'Scan gestopt — opnieuw proberen of verwijderen', progress: 0,
+          elapsedMs: performance.now() - startedAt,
+          message: caught instanceof Error ? caught.message : 'Onbekende fout bij de achtergrondscan.',
+        });
+      } finally {
+        cancelQueuedRef.current.delete(id);
+      }
+    });
+    cancelQueuedRef.current.set(id, cancel);
+  }
+
   function enqueueSnapshot(sourceBlob: Blob, source: 'camera' | 'upload' = 'camera') {
     if (jobsRef.current.length >= MAX_INBOX_JOBS) {
       setManualMessage(`Je scan-inbox zit vol (${MAX_INBOX_JOBS} kaarten). Gooi eerst kaarten weg of voeg gecontroleerde kaarten toe aan je collectie.`);
@@ -574,70 +678,31 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     const previewUrl = URL.createObjectURL(sourceBlob);
     const job: ScanInboxJob = {
       id, createdAt: Date.now(), status: 'queued', progress: 0,
-      stage: source === 'camera' ? 'Foto tijdelijk in geheugen geplaatst' : 'Geüploade foto in wachtrij geplaatst',
+      stage: 'Wacht op één van de vijf scanplaatsen',
       previewUrl, recognizedName: '', selectedName: '', collectorNumber: '', setCode: '', lang: 'en', nameText: '', numberText: '',
       options: [], printings: [], selectedPrinting: null, finish: 'nonfoil', activeStep: 1,
       sharpness: 0, nameConfidence: 0, elapsedMs: 0, message: '',
     };
     updateJobs((current) => [...current, job]);
-    setManualMessage(source === 'camera'
-      ? 'Foto gemaakt — leg de volgende kaart voor. Deze opname wordt ondertussen op de achtergrond verwerkt.'
-      : 'Foto toegevoegd — je kunt ondertussen een volgende kaart scannen.');
+    photoBlobsRef.current.set(id, sourceBlob);
+    showCaptureToast(source === 'camera' ? 'Foto gemaakt — leg de volgende kaart voor.' : 'Foto toegevoegd — je kunt de volgende kaart voorleggen.');
+    scheduleScanJob(id, sourceBlob);
+  }
 
-    const queue = queueRef.current;
-    if (!queue) {
-      updateJob(id, { status: 'error', stage: 'Scanwachtrij niet beschikbaar', message: 'Herlaad de scanner en probeer opnieuw.' });
+  function retryJob(id: string) {
+    const job = getJob(id);
+    const originalPhoto = photoBlobsRef.current.get(id);
+    if (!job || job.status !== 'error') return;
+    if (!originalPhoto) {
+      updateJob(id, { message: 'De oorspronkelijke foto is niet meer beschikbaar. Maak een nieuwe foto of upload deze opnieuw.' });
       return;
     }
-
-    // Image normalization, thumbnail creation, OCR and Scryfall lookup all run
-    // inside the same bounded queue. This guarantees that at most five complete
-    // card jobs consume CPU/RAM at once, not just the final OCR step.
-    const cancel = queue.enqueue(async () => {
-      if (!mountedRef.current || !getJob(id)) return;
-      const startedAt = performance.now();
-      updateJob(id, { status: 'processing', stage: 'Foto optimaliseren en verkleinen', progress: .01 });
-      let workingBlob = sourceBlob;
-      try {
-        try {
-          workingBlob = await normalizeScanImage(sourceBlob);
-        } catch (error) {
-          console.info('Originele scanfoto wordt gebruikt; optimaliseren is overgeslagen.', error);
-        }
-        if (!mountedRef.current || !getJob(id)) return;
-
-        const thumbnail = await createScanThumbnail(workingBlob).catch(() => workingBlob);
-        const thumbnailUrl = URL.createObjectURL(thumbnail);
-        const currentPreviewUrl = getJob(id)?.previewUrl;
-        if (!mountedRef.current || !getJob(id)) {
-          URL.revokeObjectURL(thumbnailUrl);
-          return;
-        }
-        if (currentPreviewUrl) URL.revokeObjectURL(currentPreviewUrl);
-        updateJob(id, { previewUrl: thumbnailUrl, stage: 'Foto geoptimaliseerd — PP-OCRv6 start', progress: .03 });
-
-        const result = await processScanImage(workingBlob, (progress, stage) => {
-          if (mountedRef.current && getJob(id)) updateJob(id, { status: 'processing', progress, stage });
-        });
-        if (!mountedRef.current || !getJob(id)) return;
-        updateJob(id, {
-          status: 'review', progress: 1, stage: 'Analyse afgerond — controleer de match',
-          recognizedName: result.recognizedName, selectedName: result.options[0]?.name || result.recognizedName,
-          collectorNumber: result.collectorNumber, nameText: result.nameText, numberText: result.numberText,
-          options: result.options, printings: result.printings, sharpness: result.sharpness,
-          nameConfidence: result.nameConfidence, elapsedMs: result.elapsedMs || performance.now() - startedAt,
-          message: result.notices.join(' '), activeStep: 1,
-        });
-      } catch (caught) {
-        if (mountedRef.current && getJob(id)) updateJob(id, {
-          status: 'error', stage: 'Scananalyse mislukt', progress: 0,
-          message: caught instanceof Error ? caught.message : 'Onbekende fout bij de achtergrondscan.',
-        });
-      } finally {
-        cancelQueuedRef.current.delete(id);
-      }
+    updateJob(id, {
+      status: 'queued', progress: 0, stage: 'Opnieuw ingepland — wacht op scanplaats',
+      recognizedName: '', selectedName: '', collectorNumber: '', nameText: '', numberText: '',
+      options: [], printings: [], selectedPrinting: null, message: '', elapsedMs: 0,
     });
-    cancelQueuedRef.current.set(id, cancel);
+    scheduleScanJob(id, originalPhoto);
   }
 
   async function captureFrame() {
@@ -939,6 +1004,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     cancelQueuedRef.current.delete(id);
     const job = getJob(id);
     if (job?.previewUrl) URL.revokeObjectURL(job.previewUrl);
+    photoBlobsRef.current.delete(id);
     updateJobs((current) => current.filter((entry) => entry.id !== id));
   }
 
@@ -953,6 +1019,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
       cancelQueuedRef.current.get(job.id)?.();
       cancelQueuedRef.current.delete(job.id);
       if (job.previewUrl) URL.revokeObjectURL(job.previewUrl);
+      photoBlobsRef.current.delete(job.id);
     });
     updateJobs(() => []);
     setManualMessage('Alle tijdelijke scan-foto’s en bijbehorende resultaten zijn uit de inbox verwijderd. Je opgeslagen collectie is niet gewijzigd.');
@@ -971,7 +1038,10 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     try {
       const saved = await onAddBatch(ready.map((job) => ({ card: job.selectedPrinting as CardRecord, finish: job.finish })));
       if (saved) {
-        ready.forEach((job) => URL.revokeObjectURL(job.previewUrl));
+        ready.forEach((job) => {
+          URL.revokeObjectURL(job.previewUrl);
+          photoBlobsRef.current.delete(job.id);
+        });
         const ids = new Set(ready.map((job) => job.id));
         updateJobs((current) => current.filter((job) => !ids.has(job.id)));
       }
@@ -1001,6 +1071,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
         <div className="panel-heading"><div><span className="eyebrow">01 / LIVE CAPTURE</span><h3>Camera blijft scannen</h3></div><span className="camera-live"><i /> LIVE INBOX</span></div>
         <div className="camera-frame">
           {cameraOn ? <><video ref={videoRef} autoPlay playsInline muted /><canvas ref={overlayRef} className="camera-overlay" /><div className={`camera-card-guide step-1 ${cardDetection ? 'detected' : ''}`}><span className="guide-highlight" /></div><div className={`camera-detection-pill ${cardDetection ? 'found' : ''}`}><i />{cardDetection ? (stableFor > 600 ? 'FOTO WORDT VASTGELEGD' : 'KAART GEVONDEN') : 'PLAATS KAART IN KADER'}</div></> : <div className="camera-placeholder"><div className="camera-placeholder-icon"><Camera size={28} /></div><strong>Houd een kaart in beeld</strong><span>De scanner maakt automatisch een foto wanneer de kaart duidelijk en stabiel zichtbaar is. Haal de kaart daarna weg voor de volgende opname.</span></div>}
+          {captureToast && <div className="camera-capture-toast" role="status" aria-live="polite"><Check size={14} />{captureToast}</div>}
         </div>
         {cameraOn && <div className="camera-diagnostics"><span><i className={cardDetection ? 'good' : ''} />{visionStatus}</span><small>{focusStatus}</small></div>}
         {cameraError && <div className="inline-error">{cameraError}</div>}
@@ -1060,9 +1131,10 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
               <button className="scan-photo-delete" type="button" onClick={() => removeJob(job.id)}><Trash2 size={14} /> Verwijder foto + scan</button>
               <div className="scan-inbox-main">
                 <div className="scan-inbox-card-title"><div><b>{job.selectedPrinting?.name || job.selectedName || job.recognizedName || 'Kaart wordt herkend…'}</b><small>{job.selectedPrinting ? `${job.selectedPrinting.set_name} · ${job.selectedPrinting.set_code.toUpperCase()} · #${job.selectedPrinting.collector_number}` : job.stage}</small></div>{job.elapsedMs > 0 && <small>{(job.elapsedMs / 1000).toFixed(1)}s</small>}</div>
-                {(job.status === 'queued' || job.status === 'processing') && <div className="scan-job-progress"><div><span>{job.stage}</span><b>{Math.round(job.progress * 100)}%</b></div><i><span style={{ width: `${Math.round(job.progress * 100)}%` }} /></i></div>}
+                {(job.status === 'queued' || job.status === 'processing') && <div className={`scan-job-progress ${job.status === 'queued' ? 'waiting' : ''}`}><div><span>{job.stage}</span><b>{job.status === 'queued' ? 'WACHT' : `${Math.round(job.progress * 100)}%`}</b></div><i><span style={{ width: `${Math.round(job.progress * 100)}%` }} /></i></div>}
                 {job.status === 'ready' && job.selectedPrinting && <div className="scan-ready-meta"><span>{job.selectedPrinting.mana_cost || 'No mana cost'} · Mana value {job.selectedPrinting.mana_value ?? '—'}</span><strong>{euro(priceFor(job.selectedPrinting, job.finish))}</strong></div>}
                 {job.message && <p className={`scan-job-message ${job.status === 'error' ? 'error' : ''}`}>{job.message}</p>}
+                {job.status === 'error' && <div className="scan-error-actions"><button type="button" className="secondary-button" onClick={() => retryJob(job.id)} disabled={!photoBlobsRef.current.has(job.id)}><RotateCcw size={14} /> Scan opnieuw proberen</button><button type="button" className="text-action" onClick={() => removeJob(job.id)}>Foto verwijderen</button></div>}
                 {(job.status === 'review' || job.status === 'ready' || job.status === 'error') && <div className="scan-job-step-switch">
                   <button type="button" className={job.activeStep === 1 ? 'active' : ''} onClick={() => setJobStep(job.id, 1)}><b>Stap 1</b><small>Naam</small></button>
                   <button type="button" className={job.activeStep === 2 ? 'active' : ''} onClick={() => setJobStep(job.id, 2)} disabled={!job.selectedName && !job.recognizedName}><b>Stap 2</b><small>Uitgave / foil</small></button>
@@ -1093,7 +1165,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
         })}
       </div>}
     </div>
-    <div className="catalog-footnote">Kaartfoto's worden alleen tijdelijk in het browsergeheugen verwerkt. De collectie bewaart de Scryfall-ID, finish en hoeveelheid. Maximaal vijf kaarttaken lopen gelijktijdig; meerdere OCR-aanvragen worden slim in één lokale ONNX-worker gebundeld om geheugen te sparen.</div>
+    <div className="catalog-footnote">Kaartfoto's worden alleen tijdelijk in het browsergeheugen verwerkt. De collectie bewaart de Scryfall-ID, finish en hoeveelheid. Maximaal vijf kaarttaken kunnen tegelijk lopen. De tekstvarianten worden waar mogelijk in één gedeelde lokale ONNX-worker gebundeld; vastlopende scans krijgen een foutmelding en kunnen opnieuw worden gestart.</div>
   </section>;
 }
 
