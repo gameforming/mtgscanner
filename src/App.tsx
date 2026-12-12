@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { FormEvent, ReactNode } from 'react';
+import type { FormEvent, ReactNode, TouchEvent } from 'react';
 import {
   ArrowDownUp, ArrowLeft, ArrowRight, BarChart3, Camera, Check, ChevronDown,
   CircleHelp, ClipboardList, Layers3, LogOut, Minus, Plus, Search, Settings2,
-  ShieldCheck, Sparkles, Upload, Wallet, X, ScanLine, Library, SlidersHorizontal,
+  ShieldCheck, Sparkles, Upload, Wallet, X, ScanLine, Library, SlidersHorizontal, Clock3,
 } from 'lucide-react';
-import { apiConfigured, euro, getCard, getCardsByIds, getCardSuggestions, priceFor, resolvePrint, searchCards } from './lib/api';
+import { apiConfigured, euro, getCardsByIds, getCardSuggestions, priceFor, resolvePrint, searchCards } from './lib/api';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import CardSearchInput from './lib/CardSearchInput';
-import { readCardName, readCardNumber, warmupCardOcr } from './lib/scan';
-import { captureSharpestVideoFrame, detectCardInVideo, focusCameraTrack, setCameraTorch } from './lib/cardVision';
+import { warmupCardOcr } from './lib/scan';
+import { processScanImage, type ScanNameOption } from './lib/scanPipeline';
+import { normalizeCardName, rankCardNames, scoreCardName } from './lib/scanMatch';
+import { ScanJobQueue } from './lib/scanJobQueue';
+import { createScanThumbnail } from './lib/scanThumbnail';
+import { normalizeScanImage } from './lib/scanImageMemory';
+import { captureSharpestVideoFrame, cardFingerprintDifference, detectCardInVideo, focusCameraTrack, sampleCardFingerprint, setCameraTorch } from './lib/cardVision';
 import type { CardQuad } from './lib/cardVision';
 import { measureCardMotion } from './lib/scanMotion';
 import type { CardRecord, CollectionRow, Finish } from './types';
@@ -408,7 +413,34 @@ function EmptyState({ onScan }: { onScan: () => void }) {
   return <div className="empty-state"><div className="empty-icon"><Layers3 size={29} /></div><h3>Your vault is empty</h3><p>Scan je eerste Magic-kaart of zoek een specifieke printing om je collectie op te bouwen.</p><button className="primary-button" onClick={onScan}><ScanLine size={17} /> Start scanning</button></div>;
 }
 
-type QueuedScan = { key: string; card: CardRecord; finish: Finish };
+type InboxStatus = 'queued' | 'processing' | 'review' | 'ready' | 'error';
+type InboxStep = 1 | 2;
+interface ScanInboxJob {
+  id: string;
+  createdAt: number;
+  status: InboxStatus;
+  progress: number;
+  stage: string;
+  previewUrl: string;
+  recognizedName: string;
+  selectedName: string;
+  collectorNumber: string;
+  setCode: string;
+  lang: string;
+  nameText: string;
+  numberText: string;
+  options: ScanNameOption[];
+  printings: CardRecord[];
+  selectedPrinting: CardRecord | null;
+  finish: Finish;
+  activeStep: InboxStep;
+  sharpness: number;
+  nameConfidence: number;
+  elapsedMs: number;
+  message: string;
+}
+
+const MAX_INBOX_JOBS = 18;
 
 function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRecord; finish: Finish }>) => Promise<boolean> }) {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -416,10 +448,16 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
   const streamRef = useRef<MediaStream | null>(null);
   const stableSinceRef = useRef<number | null>(null);
   const lastQuadRef = useRef<CardQuad | null>(null);
+  const lastFingerprintRef = useRef<Uint8Array | null>(null);
   const visionFailedRef = useRef(false);
   const autoCaptureArmedRef = useRef(true);
-  const autoCaptureBusyRef = useRef(false);
+  const captureBusyRef = useRef(false);
   const cardAbsentSinceRef = useRef<number | null>(null);
+  const queueRef = useRef<ScanJobQueue | null>(null);
+  const jobsRef = useRef<ScanInboxJob[]>([]);
+  const cancelQueuedRef = useRef<Map<string, () => void>>(new Map());
+  const touchStartRef = useRef<{ id: string; x: number; y: number } | null>(null);
+  const mountedRef = useRef(true);
   const [cameraError, setCameraError] = useState('');
   const [cameraOn, setCameraOn] = useState(false);
   const [focusStatus, setFocusStatus] = useState('Autofocus wordt ingesteld…');
@@ -428,24 +466,35 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
   const [cardDetection, setCardDetection] = useState<CardQuad | null>(null);
   const [stableFor, setStableFor] = useState(0);
   const [visionStatus, setVisionStatus] = useState('Camera klaar — plaats een kaart in het kader.');
-  const [scanQuality, setScanQuality] = useState('');
-  const [ocrBusy, setOcrBusy] = useState(false);
-  const [ocrProgress, setOcrProgress] = useState(0);
-  const [ocrText, setOcrText] = useState('');
-  const [cardName, setCardName] = useState('');
-  const [scanStep, setScanStep] = useState<1 | 2>(1);
-  const [nameCandidates, setNameCandidates] = useState<CardRecord[]>([]);
-  const [collectorNumber, setCollectorNumber] = useState('');
-  const [setCode, setSetCode] = useState('');
-  const [lang, setLang] = useState('en');
-  const [finish, setFinish] = useState<Finish>('nonfoil');
-  const [matches, setMatches] = useState<CardRecord[]>([]);
-  const [selected, setSelected] = useState<CardRecord | null>(null);
-  const [searching, setSearching] = useState(false);
-  const [error, setError] = useState('');
-  const [liveCard, setLiveCard] = useState<CardRecord | null>(null);
-  const [scanQueue, setScanQueue] = useState<QueuedScan[]>([]);
+  const [scanJobs, setScanJobs] = useState<ScanInboxJob[]>([]);
   const [savingQueue, setSavingQueue] = useState(false);
+  const [manualMessage, setManualMessage] = useState('');
+
+  function updateJobs(updater: (current: ScanInboxJob[]) => ScanInboxJob[]) {
+    setScanJobs((current) => {
+      const next = updater(current);
+      jobsRef.current = next;
+      return next;
+    });
+  }
+  function updateJob(id: string, patch: Partial<ScanInboxJob> | ((job: ScanInboxJob) => ScanInboxJob)) {
+    updateJobs((current) => current.map((job) => {
+      if (job.id !== id) return job;
+      return typeof patch === 'function' ? patch(job) : { ...job, ...patch };
+    }));
+  }
+  function getJob(id: string) { return jobsRef.current.find((job) => job.id === id); }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    queueRef.current = new ScanJobQueue(2);
+    return () => {
+      mountedRef.current = false;
+      queueRef.current?.dispose();
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      jobsRef.current.forEach((job) => URL.revokeObjectURL(job.previewUrl));
+    };
+  }, []);
 
   const stopCamera = useCallback(() => {
     streamRef.current?.getTracks().forEach((track) => track.stop());
@@ -456,12 +505,12 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     setStableFor(0);
     stableSinceRef.current = null;
     lastQuadRef.current = null;
+    lastFingerprintRef.current = null;
     autoCaptureArmedRef.current = true;
-    autoCaptureBusyRef.current = false;
+    captureBusyRef.current = false;
     cardAbsentSinceRef.current = null;
   }, []);
 
-  useEffect(() => () => streamRef.current?.getTracks().forEach((track) => track.stop()), []);
   useEffect(() => {
     if (cameraOn && videoRef.current && streamRef.current) {
       videoRef.current.srcObject = streamRef.current;
@@ -474,10 +523,6 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     setVisionStatus('Camera starten…');
     visionFailedRef.current = false;
     try {
-      // Request a modest preview size for fast, reliable startup on phones.
-      // The still-photo camera pipeline is used at capture time when supported.
-      // Prefer the rear camera on phones. Desktop/laptop webcams often do not
-      // expose a facingMode, so retry with a plain video constraint if needed.
       let stream: MediaStream;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
@@ -492,13 +537,10 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
       }
       streamRef.current = stream;
       const track = stream.getVideoTracks()[0];
-      setFocusStatus('Autofocus van telefoon actief');
+      setFocusStatus('Camera-autofocus actief');
       setTorchAvailable(false);
       setCameraOn(true);
-      setVisionStatus('Camera gereed — plaats de volledige kaart in het kader.');
-
-      // Camera preview is already visible. Focus/exposure controls are applied
-      // in the background and can never delay the first frame from appearing.
+      setVisionStatus('Camera gereed — leg een kaart volledig in het kader.');
       if (track) {
         void focusCameraTrack(track).then((focus) => {
           if (streamRef.current !== stream) return;
@@ -506,9 +548,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
           setTorchAvailable(focus.torch);
         });
       }
-      // Warm OCR after the preview has appeared. Any network/model loading is
-      // kept off the camera startup path and benefits from browser caching.
-      window.setTimeout(() => { void warmupCardOcr().catch((error) => console.info('OCR wordt bij de eerste scan geladen.', error)); }, 700);
+      window.setTimeout(() => { void warmupCardOcr().catch((error) => console.info('OCR wordt bij de eerste scan geladen.', error)); }, 500);
     } catch (caught) {
       setCameraError(caught instanceof Error && caught.name === 'NotAllowedError'
         ? 'Cameratoegang geweigerd. Geef deze website cameratoestemming in je browserinstellingen.'
@@ -517,115 +557,106 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     }
   }
 
-  async function lookupCardName(name: string) {
-    const clean = name.trim();
-    if (clean.length < 2) { setError('Vul eerst een kaartnaam in.'); return; }
-    setSearching(true); setError(''); setMatches([]); setSelected(null); setLiveCard(null);
-    try {
-      const quoted = clean.replaceAll('"', '');
-      const normalized = (value: string) => value.toLocaleLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-      let exact: CardRecord[] = [];
-      // 1) Exact title lookup is fastest and protects full multi-word names.
+  function enqueueSnapshot(sourceBlob: Blob, source: 'camera' | 'upload' = 'camera') {
+    if (jobsRef.current.length >= MAX_INBOX_JOBS) {
+      setManualMessage(`Je scan-inbox zit vol (${MAX_INBOX_JOBS} kaarten). Gooi eerst kaarten weg of voeg gecontroleerde kaarten toe aan je collectie.`);
+      return;
+    }
+    if (sourceBlob.size > 30 * 1024 * 1024) {
+      setManualMessage('Deze foto is groter dan 30 MB. Verklein de foto of maak een nieuwe opname.');
+      return;
+    }
+
+    const id = `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const previewUrl = URL.createObjectURL(sourceBlob);
+    const job: ScanInboxJob = {
+      id, createdAt: Date.now(), status: 'queued', progress: 0,
+      stage: source === 'camera' ? 'Foto tijdelijk in geheugen geplaatst' : 'Geüploade foto in wachtrij geplaatst',
+      previewUrl, recognizedName: '', selectedName: '', collectorNumber: '', setCode: '', lang: 'en', nameText: '', numberText: '',
+      options: [], printings: [], selectedPrinting: null, finish: 'nonfoil', activeStep: 1,
+      sharpness: 0, nameConfidence: 0, elapsedMs: 0, message: '',
+    };
+    updateJobs((current) => [...current, job]);
+    setManualMessage('Foto vastgelegd in tijdelijk geheugen. De camera blijft beschikbaar terwijl de foto wordt geoptimaliseerd en op de achtergrond wordt onderzocht.');
+
+    // Normalize large uploads and make a small preview before queuing OCR. The
+    // original full-resolution object URL is released as soon as the preview exists.
+    void (async () => {
+      let workingBlob = sourceBlob;
       try {
-        const exactResult = await searchCards(`!"${quoted}"`);
-        exact = exactResult.data.filter((card) => normalized(card.name) === normalized(clean));
-      } catch { /* continue with the recovery ladder */ }
-
-      // 2) Scryfall autocomplete is a card-name dictionary, not a generic
-      // language model. It can complete an OCR-truncated prefix such as Dain.
-      if (!exact.length) {
-        const suggestions = await getCardSuggestions(clean).catch(() => [] as string[]);
-        const prefixMatches = suggestions
-          .filter((suggestion) => normalized(suggestion).startsWith(normalized(clean)))
-          .sort((a, b) => a.length - b.length);
-        for (const suggestion of [...prefixMatches, ...suggestions].filter((value, index, all) => all.indexOf(value) === index).slice(0, 8)) {
-          const candidateResult = await searchCards(`!"${suggestion.replaceAll('"', '')}"`).catch(() => ({ data: [] as CardRecord[] }));
-          const candidateCards = candidateResult.data.filter((card) => normalized(card.name) === normalized(suggestion));
-          if (candidateCards.length) { exact = candidateCards; break; }
-        }
+        workingBlob = await normalizeScanImage(sourceBlob);
+      } catch (error) {
+        console.info('Originele scanfoto wordt gebruikt; optimaliseren is overgeslagen.', error);
       }
-
-      // 3) Search only the name field for partial OCR fragments. This catches
-      // first-word reads ("Dain") that autocomplete may not return on its own.
-      if (!exact.length && !/[():]/.test(clean)) {
-        const partial = await searchCards(`name:${clean}`).catch(() => ({ data: [] as CardRecord[] }));
-        const needle = normalized(clean);
-        const partialNames = [...new Set(partial.data
-          .filter((card) => normalized(card.name).startsWith(needle) || normalized(card.name).split(' ')[0] === needle)
-          .map((card) => card.name))];
-        if (partialNames.length === 1) {
-          exact = partial.data.filter((card) => normalized(card.name) === normalized(partialNames[0]));
-        } else if (partialNames.length > 1) {
-          // Prefer the candidate with the closest title length; don't silently
-          // choose a different card when the OCR fragment is ambiguous.
-          const ranked = partialNames.sort((a, b) => Math.abs(a.length - clean.length) - Math.abs(b.length - clean.length));
-          const bestLength = Math.abs(ranked[0].length - clean.length);
-          const tied = ranked.filter((candidate) => Math.abs(candidate.length - clean.length) === bestLength);
-          if (tied.length === 1) exact = partial.data.filter((card) => normalized(card.name) === normalized(tied[0]));
-        }
-      }
-
-      // 4) Last-resort fuzzy recovery for character-level OCR mistakes.
-      if (!exact.length) {
-        const suggestions = await getCardSuggestions(clean).catch(() => [] as string[]);
-        for (const suggestion of suggestions.slice(0, 5)) {
-          const candidateResult = await searchCards(`!"${suggestion.replaceAll('"', '')}"`).catch(() => ({ data: [] as CardRecord[] }));
-          const candidateCards = candidateResult.data.filter((card) => normalized(card.name) === normalized(suggestion));
-          if (candidateCards.length) { exact = candidateCards; break; }
-        }
-      }
-      if (!exact.length) {
-        setNameCandidates([]);
-        setError(`Geen betrouwbare volledige kaartnaam gevonden voor “${clean}”. De scanner heeft mogelijk maar een deel gelezen; scan opnieuw of vul de volledige naam in.`);
+      if (!mountedRef.current || !getJob(id)) {
+        URL.revokeObjectURL(previewUrl);
         return;
       }
-      const unique = [...exact].sort((a, b) => (b.released_at || '').localeCompare(a.released_at || ''));
-      setCardName(unique[0].name);
-      setNameCandidates(unique.slice(0, 30));
-      setScanStep(1);
-      setScanQuality(`Volledige kaartnaam bevestigd · mana value ${unique[0].mana_value ?? 'onbekend'}`);
-    } catch (caught) {
-      setNameCandidates([]);
-      setError(caught instanceof Error ? caught.message : 'Kaartnaam zoeken bij Scryfall is mislukt.');
-    } finally { setSearching(false); }
-  }
 
-  async function recognizeImage(blob: Blob) {
-    setOcrBusy(true); setOcrProgress(0); setError(''); setScanQuality('');
-    try {
-      if (scanStep === 1) {
-        const result = await readCardName(blob, setOcrProgress);
-        setOcrText(result.text);
-        const qualityLabel = result.cardDetected
-          ? `Kaart gevonden (${Math.round(result.confidence * 100)}% vormmatch)`
-          : 'Kaartvorm niet gevonden — titelzone uit het middenkader gelezen';
-        setScanQuality(`${qualityLabel} · scherpte ${Math.round(result.sharpness)}`);
-        if (result.name) {
-          setCardName(result.name);
-          if (result.sharpness < 24) setError('De foto is onscherp. Je kunt de naam aanpassen of opnieuw scannen.');
-          else await lookupCardName(result.name);
-        } else {
-          setError('De kaartnaam is niet goed gelezen. Richt de camera op de bovenrand van de kaart en probeer opnieuw, of typ de naam zelf.');
-        }
-      } else {
-        const result = await readCardNumber(blob, setOcrProgress);
-        setOcrText(result.text);
-        const qualityLabel = result.cardDetected
-          ? `Kaart gevonden (${Math.round(result.confidence * 100)}% vormmatch)`
-          : 'Kaartvorm niet gevonden — voettekst uit het middenkader gelezen';
-        setScanQuality(`${qualityLabel} · scherpte ${Math.round(result.sharpness)}`);
-        if (result.collectorNumber) setCollectorNumber(result.collectorNumber);
-        if (result.sharpness < 24) setError('De foto is waarschijnlijk bewogen. Probeer de kaart even stil te houden en scan de onderrand opnieuw.');
-        else if (!result.collectorNumber) setError('Het kaartnummer is niet herkend. Maak een scherpe foto van alleen de onderste rand of vul het nummer handmatig in.');
+      const thumbnail = await createScanThumbnail(workingBlob).catch(() => workingBlob);
+      const thumbnailUrl = URL.createObjectURL(thumbnail);
+      const currentPreviewUrl = getJob(id)?.previewUrl;
+      if (!getJob(id)) {
+        URL.revokeObjectURL(thumbnailUrl);
+        if (currentPreviewUrl) URL.revokeObjectURL(currentPreviewUrl);
+        return;
       }
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'OCR is mislukt. Vul de gegevens handmatig in.');
-    } finally { setOcrBusy(false); }
+      if (currentPreviewUrl) URL.revokeObjectURL(currentPreviewUrl);
+      updateJob(id, { previewUrl: thumbnailUrl, stage: 'Foto geoptimaliseerd — achtergrondanalyse start', progress: .01 });
+
+      const cancel = queueRef.current?.enqueue(async () => {
+        if (!mountedRef.current || !getJob(id)) return;
+        updateJob(id, { status: 'processing', stage: 'OCR-worker gestart', progress: .02 });
+        const startedAt = performance.now();
+        try {
+          const result = await processScanImage(workingBlob, (progress, stage) => {
+            if (mountedRef.current && getJob(id)) updateJob(id, { status: 'processing', progress, stage });
+          });
+          if (!mountedRef.current || !getJob(id)) return;
+          updateJob(id, {
+            status: 'review', progress: 1, stage: 'Analyse afgerond — controleer de match',
+            recognizedName: result.recognizedName, selectedName: result.options[0]?.name || result.recognizedName,
+            collectorNumber: result.collectorNumber, nameText: result.nameText, numberText: result.numberText,
+            options: result.options, printings: result.printings, sharpness: result.sharpness,
+            nameConfidence: result.nameConfidence, elapsedMs: result.elapsedMs || performance.now() - startedAt,
+            message: result.notices.join(' '), activeStep: 1,
+          });
+        } catch (caught) {
+          if (mountedRef.current && getJob(id)) updateJob(id, {
+            status: 'error', stage: 'Scananalyse mislukt', progress: 0,
+            message: caught instanceof Error ? caught.message : 'Onbekende fout bij de achtergrondscan.',
+          });
+        } finally {
+          cancelQueuedRef.current.delete(id);
+        }
+      });
+      if (cancel) cancelQueuedRef.current.set(id, cancel);
+    })().catch((caught) => {
+      if (mountedRef.current && getJob(id)) updateJob(id, {
+        status: 'error', stage: 'Foto voorbereiden mislukt', progress: 0,
+        message: caught instanceof Error ? caught.message : 'Foto kon niet voor de achtergrondscan worden voorbereid.',
+      });
+      if (!getJob(id)) URL.revokeObjectURL(previewUrl);
+    });
   }
 
-  async function handleNameSearch(event: FormEvent) {
-    event.preventDefault();
-    await lookupCardName(cardName);
+  async function captureFrame() {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || captureBusyRef.current) return;
+    captureBusyRef.current = true;
+    autoCaptureArmedRef.current = false;
+    stableSinceRef.current = null;
+    lastQuadRef.current = null;
+    try {
+      // A quick 4-frame sharpness burst is copied to a Blob; OCR never blocks capture.
+      const snapshot = await captureSharpestVideoFrame(video, 4);
+      enqueueSnapshot(snapshot, 'camera');
+      setVisionStatus('Foto veilig in de scan-inbox — camera blijft klaar voor de volgende kaart.');
+    } catch (caught) {
+      setManualMessage(caught instanceof Error ? caught.message : 'Foto maken is mislukt.');
+    } finally {
+      captureBusyRef.current = false;
+    }
   }
 
   async function focusNow() {
@@ -635,7 +666,6 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     try {
       const capabilities = ((track as any).getCapabilities?.() || {}) as Record<string, any>;
       if (Array.isArray(capabilities.focusMode) && capabilities.focusMode.includes('single-shot')) {
-        // Bound camera-driver calls: some mobile browsers never resolve these.
         const apply = track.applyConstraints({ ...track.getConstraints(), advanced: [{ focusMode: 'single-shot' } as MediaTrackConstraintSet] });
         await Promise.race([apply, new Promise<void>((resolve) => window.setTimeout(resolve, 900))]);
         window.setTimeout(() => {
@@ -649,9 +679,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
         await Promise.race([focusCameraTrack(track), new Promise<void>((resolve) => window.setTimeout(resolve, 1000))]);
         setFocusStatus('Autofocus via camera');
       }
-    } catch {
-      setFocusStatus('Gebruik de autofocus van je camera');
-    }
+    } catch { setFocusStatus('Gebruik de autofocus van je camera'); }
   }
 
   async function toggleTorch() {
@@ -661,31 +689,6 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     const applied = await setCameraTorch(track, next);
     if (applied) setTorchOn(next);
     else setCameraError('De lamp/torch kan niet door deze camera worden ingesteld.');
-  }
-
-  async function captureFrame() {
-    const video = videoRef.current;
-    const track = streamRef.current?.getVideoTracks()[0];
-    if (!video || !video.videoWidth) return;
-    await focusNow();
-    // ImageCapture uses the camera's still-photo pipeline where available; the fallback uses the live stream.
-    const ImageCaptureCtor = (window as Window & { ImageCapture?: new (track: MediaStreamTrack) => { takePhoto?: () => Promise<Blob> } }).ImageCapture;
-    if (track && ImageCaptureCtor) {
-      try {
-        const photoPromise = new ImageCaptureCtor(track).takePhoto?.();
-        const photo = photoPromise
-          ? await Promise.race([photoPromise, new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 650))])
-          : null;
-        if (photo) { await recognizeImage(photo); return; }
-      } catch { /* Fall back to the already-running video stream on unsupported devices. */ }
-    }
-    try {
-      // Select the least motion-blurred frame from a short 3-frame burst.
-      const bestFrame = await captureSharpestVideoFrame(video, 3);
-      await recognizeImage(bestFrame);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Camera-opname is mislukt.');
-    }
   }
 
   useEffect(() => {
@@ -704,6 +707,19 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
           setCardDetection(quad);
           if (quad) {
             cardAbsentSinceRef.current = null;
+            const fingerprint = sampleCardFingerprint(video, quad);
+            const previousFingerprint = lastFingerprintRef.current;
+            const changedCard = Boolean(!autoCaptureArmedRef.current && fingerprint && previousFingerprint
+              && cardFingerprintDifference(previousFingerprint, fingerprint) > .21);
+            if (changedCard) {
+              // A new card can replace the prior one without an empty camera frame.
+              autoCaptureArmedRef.current = true;
+              stableSinceRef.current = now;
+              lastQuadRef.current = quad;
+              setStableFor(0);
+              setVisionStatus('Nieuwe kaart herkend — beeld wordt opnieuw stabiel gecontroleerd.');
+            }
+            if (fingerprint) lastFingerprintRef.current = fingerprint;
             const previous = lastQuadRef.current;
             const motion = previous
               ? measureCardMotion(previous, quad, video.videoWidth, video.videoHeight)
@@ -717,49 +733,38 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
             }
             lastQuadRef.current = quad;
             const stableDuration = stableSinceRef.current ? now - stableSinceRef.current : 0;
-            setVisionStatus(stableDuration > 850
-              ? 'Kaart stabiel — multi-frame scan…'
-              : 'Kaart gevonden — houd hem even stil');
-            // Capture automatically after sustained stability. The burst selector
-            // chooses the sharpest frame, so a briefly moving card is less likely
-            // to produce a blurred OCR input.
-            if (stableDuration > 850 && autoCaptureArmedRef.current && !autoCaptureBusyRef.current) {
+            setVisionStatus(stableDuration > 620
+              ? 'Kaart stabiel — scherpe foto wordt vastgelegd; OCR draait apart'
+              : 'Kaart gevonden — wacht op stabiel beeld');
+            if (stableDuration > 620 && autoCaptureArmedRef.current && !captureBusyRef.current) {
               autoCaptureArmedRef.current = false;
-              autoCaptureBusyRef.current = true;
               stableSinceRef.current = null;
               lastQuadRef.current = null;
-              void captureFrame().finally(() => {
-                autoCaptureBusyRef.current = false;
-                // Do not immediately rescan the same card. The no-card detector
-                // rearms step 1 after removal; step 2 rearms after removal too.
-              });
+              void captureFrame();
             }
           } else {
             stableSinceRef.current = null;
             lastQuadRef.current = null;
+            lastFingerprintRef.current = null;
             setStableFor(0);
-            if (autoCaptureBusyRef.current === false && scanStep === 2) {
-              if (cardAbsentSinceRef.current === null) cardAbsentSinceRef.current = now;
-              if (now - cardAbsentSinceRef.current > 650) autoCaptureArmedRef.current = true;
-            } else if (scanStep === 1) {
-              autoCaptureArmedRef.current = true;
-            }
-            setVisionStatus('Plaats de volledige kaart binnen het kader.');
+            if (cardAbsentSinceRef.current === null) cardAbsentSinceRef.current = now;
+            if (now - cardAbsentSinceRef.current > 700) autoCaptureArmedRef.current = true;
+            setVisionStatus('Haal de vorige kaart weg en plaats de volgende kaart in het kader.');
           }
         }).catch(() => {
           visionFailedRef.current = true;
-          if (alive) setVisionStatus('Kaartdetectie tijdelijk niet beschikbaar — gebruik het kader en maak een foto.');
+          if (alive) setVisionStatus('Kaartdetectie tijdelijk niet beschikbaar — gebruik de fotoknop.');
         }).finally(() => {
           detecting = false;
-          if (alive) timer = window.setTimeout(tick, 260);
+          if (alive) timer = window.setTimeout(tick, 230);
         });
         return;
       }
-      timer = window.setTimeout(tick, 260);
+      timer = window.setTimeout(tick, 230);
     };
-    timer = window.setTimeout(tick, 120);
+    timer = window.setTimeout(tick, 110);
     return () => { alive = false; window.clearTimeout(timer); };
-  }, [cameraOn, scanStep]);
+  }, [cameraOn]);
 
   useEffect(() => {
     const canvas = overlayRef.current;
@@ -783,7 +788,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     points.forEach((point, index) => index === 0 ? context.moveTo(point.x, point.y) : context.lineTo(point.x, point.y));
     context.closePath();
     context.lineWidth = 3;
-    context.strokeStyle = stableFor > 700 ? '#79e6ad' : '#f0ce76';
+    context.strokeStyle = stableFor > 600 ? '#79e6ad' : '#f0ce76';
     context.shadowColor = context.strokeStyle;
     context.shadowBlur = 12;
     context.stroke();
@@ -794,135 +799,232 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     }
   }, [cameraOn, cardDetection, stableFor]);
 
-  async function searchPrintings(event: FormEvent) {
-    event.preventDefault();
-    if (!cardName.trim() || !collectorNumber.trim()) {
-      setError('Vul de kaartnaam en het collector number in.');
-      return;
-    }
-    setSearching(true); setError(''); setSelected(null); setLiveCard(null); setMatches([]);
+  async function searchNameForJob(id: string) {
+    const job = getJob(id);
+    if (!job) return;
+    const query = job.selectedName.trim() || job.recognizedName.trim();
+    if (query.length < 2) { updateJob(id, { message: 'Typ eerst minimaal twee letters van de kaartnaam.' }); return; }
+    updateJob(id, { status: 'processing', stage: 'Naamcorrectie en Scryfall-suggesties zoeken', progress: .72, message: '' });
     try {
-      const result = await resolvePrint({ name: cardName, collector_number: collectorNumber, set_code: setCode, lang });
-      const exactName = result.data.filter((card) => card.name.toLocaleLowerCase() === cardName.trim().toLocaleLowerCase());
-      setMatches(exactName.length ? exactName : result.data);
-      if (!result.data.length) setError('Geen printing gevonden met dit kaartnummer. Controleer het nummer en eventueel de setcode.');
-    } catch (caught) { setError(caught instanceof Error ? caught.message : 'Zoeken is mislukt.'); }
-    finally { setSearching(false); }
-  }
-
-  async function chooseCard(card: CardRecord) {
-    setSelected(card);
-    setFinish(card.finishes?.includes('nonfoil') ? 'nonfoil' : card.finishes?.[0] || 'nonfoil');
-    setLiveCard(null);
-    try {
-      const detail = await getCard(card.id);
-      setLiveCard(detail.data);
-    } catch {
-      setLiveCard(card);
+      const suggestions = await getCardSuggestions(query).catch(() => []);
+      const names = rankCardNames(query, [query, ...suggestions]).slice(0, 6);
+      const rows = await Promise.all(names.map(async (name) => {
+        const result = await searchCards(`!"${name.replaceAll('"', '')}"`).catch(() => ({ data: [] as CardRecord[] }));
+        const printings = result.data.filter((card) => normalizeCardName(card.name) === normalizeCardName(name));
+        return { name, preview: printings[0] || null, printings, score: scoreCardName(query, name) };
+      }));
+      const options = rows.filter((entry) => entry.preview).sort((a, b) => b.score - a.score);
+      updateJob(id, {
+        status: 'review', stage: options.length ? 'Kaartnaam-opties gevonden' : 'Geen kaartnaam gevonden — pas de tekst aan', progress: 1,
+        options, selectedName: options[0]?.name || query, printings: options[0]?.printings || [],
+        activeStep: options.length ? 2 : 1, message: options.length ? '' : `Geen directe match voor “${query}”. Probeer de naam aan te passen.`,
+      });
+    } catch (caught) {
+      updateJob(id, { status: 'error', stage: 'Naam zoeken mislukt', message: caught instanceof Error ? caught.message : 'Scryfall-zoekopdracht mislukt.' });
     }
   }
 
-  const chosen = liveCard || selected;
-  const availableFinishes = selected?.finishes?.length ? selected.finishes : ['nonfoil'];
-
-  function queueChosenCard() {
-    if (!chosen) return;
-    setScanQueue((current) => [...current, { key: `${chosen.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, card: chosen, finish }]);
-    setSelected(null);
-    setLiveCard(null);
-    setMatches([]);
-    setCardName('');
-    setNameCandidates([]);
-    setScanStep(1);
-    setCollectorNumber('');
-    setSetCode('');
-    setOcrText('');
-    setScanQuality('');
-    setError('');
+  async function searchPrintingsForJob(id: string) {
+    const job = getJob(id);
+    if (!job) return;
+    const name = job.selectedName.trim() || job.recognizedName.trim();
+    if (!name) { updateJob(id, { activeStep: 1, message: 'Selecteer of typ eerst een volledige kaartnaam.' }); return; }
+    updateJob(id, { status: 'processing', stage: 'Exacte uitgave op naam, set en collector number zoeken', progress: .8, message: '' });
+    try {
+      let rows: CardRecord[] = [];
+      const requestedSet = job.setCode.trim().toLowerCase();
+      const requestedLang = job.lang.trim().toLowerCase();
+      if (job.collectorNumber.trim()) {
+        const collector = job.collectorNumber.trim().split('/')[0].trim();
+        const result = await resolvePrint({ name, collector_number: collector, set_code: requestedSet, lang: requestedLang });
+        rows = result.data.filter((card) =>
+          normalizeCardName(card.name) === normalizeCardName(name)
+          && card.collector_number.toLowerCase() === collector.toLowerCase()
+          && (!requestedSet || card.set_code.toLowerCase() === requestedSet)
+          && (!requestedLang || card.lang.toLowerCase() === requestedLang)
+        );
+      }
+      if (!rows.length) {
+        const queryParts = [`!"${name.replaceAll('"', '')}"`];
+        if (requestedSet) queryParts.push(`set:${requestedSet}`);
+        if (requestedLang) queryParts.push(`lang:${requestedLang}`);
+        const result = await searchCards(queryParts.join(' '));
+        rows = result.data.filter((card) =>
+          normalizeCardName(card.name) === normalizeCardName(name)
+          && (!requestedSet || card.set_code.toLowerCase() === requestedSet)
+          && (!requestedLang || card.lang.toLowerCase() === requestedLang)
+        );
+      }
+      rows = [...new Map(rows.map((card) => [card.id, card])).values()]
+        .sort((a, b) => (b.released_at || '').localeCompare(a.released_at || ''));
+      updateJob(id, {
+        status: 'review', stage: rows.length ? `${rows.length} mogelijke printings gevonden` : 'Geen printing gevonden',
+        progress: 1, printings: rows,
+        message: rows.length ? (job.collectorNumber ? 'Controleer set, collector number en taal voordat je kiest.' : 'Kies de juiste uitgave uit de lijst, of vul het collector number in om te filteren.') : 'Controleer de kaartnaam en het collector number. Je kunt beide aanpassen.',
+        activeStep: 2,
+      });
+    } catch (caught) {
+      updateJob(id, { status: 'error', stage: 'Printing zoeken mislukt', message: caught instanceof Error ? caught.message : 'Scryfall-zoekopdracht mislukt.' });
+    }
   }
 
-  async function commitQueue() {
-    if (!scanQueue.length || savingQueue) return;
+  function selectNameOption(id: string, option: ScanNameOption) {
+    const currentJob = getJob(id);
+    const initialPrintings = currentJob?.collectorNumber.trim()
+      && normalizeCardName(currentJob.selectedName || currentJob.recognizedName) === normalizeCardName(option.name)
+      && currentJob.printings.length
+      ? currentJob.printings
+      : option.printings;
+    updateJob(id, {
+      selectedName: option.name, printings: initialPrintings, selectedPrinting: null,
+      status: 'review', activeStep: 2,
+      message: initialPrintings.length ? 'Kies nu in stap 2 de exacte set en het collector number.' : 'Zoek de uitgave met het collector number.',
+    });
+  }
+
+  function selectPrinting(id: string, card: CardRecord) {
+    const defaultFinish = card.finishes?.includes('nonfoil') ? 'nonfoil' : card.finishes?.[0] || 'nonfoil';
+    updateJob(id, {
+      selectedPrinting: card, finish: defaultFinish as Finish, status: 'ready', activeStep: 2,
+      message: 'Printing gekozen. Controleer hieronder foil/nonfoil en voeg daarna alle goedgekeurde kaarten samen toe.',
+    });
+  }
+
+  function removeJob(id: string) {
+    cancelQueuedRef.current.get(id)?.();
+    cancelQueuedRef.current.delete(id);
+    const job = getJob(id);
+    if (job) URL.revokeObjectURL(job.previewUrl);
+    updateJobs((current) => current.filter((entry) => entry.id !== id));
+  }
+
+  function setJobStep(id: string, step: InboxStep) {
+    const job = getJob(id);
+    if (!job || job.status === 'processing' || job.status === 'queued') return;
+    updateJob(id, { activeStep: step });
+  }
+
+  async function commitReadyJobs() {
+    const ready = jobsRef.current.filter((job) => job.status === 'ready' && job.selectedPrinting);
+    if (!ready.length || savingQueue) return;
     setSavingQueue(true);
     try {
-      const saved = await onAddBatch(scanQueue.map(({ card, finish: cardFinish }) => ({ card, finish: cardFinish })));
-      if (saved) setScanQueue([]);
+      const saved = await onAddBatch(ready.map((job) => ({ card: job.selectedPrinting as CardRecord, finish: job.finish })));
+      if (saved) {
+        ready.forEach((job) => URL.revokeObjectURL(job.previewUrl));
+        const ids = new Set(ready.map((job) => job.id));
+        updateJobs((current) => current.filter((job) => !ids.has(job.id)));
+      }
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'De scanrij kon niet worden opgeslagen. Probeer het opnieuw.');
-    } finally {
-      setSavingQueue(false);
-    }
+      setManualMessage(caught instanceof Error ? caught.message : 'De goedgekeurde scans konden niet worden opgeslagen.');
+    } finally { setSavingQueue(false); }
   }
 
-  return <section className="content-section scanner-layout">
-    <div className="scanner-intro"><span className="eyebrow">CAMERA · OCR · SCRYFALL PRINT MATCH</span><h2>Herken kaarten in twee stappen.</h2><p>Eerst de kaartnaam en mana value, daarna het setnummer om de exacte uitgave en prijs te vinden.</p></div>
-    <div className="scanner-columns">
+  const readyCount = scanJobs.filter((job) => job.status === 'ready').length;
+  const processingCount = scanJobs.filter((job) => job.status === 'processing' || job.status === 'queued').length;
+
+  return <section className="content-section scanner-layout advanced-scanner-layout">
+    <div className="scanner-intro"><span className="eyebrow">MULTI-CAPTURE · PARALLEL OCR · SCRYFALL PRINT MATCH</span><h2>Scan door. Controleer ondertussen.</h2><p>Elke duidelijke kaart wordt direct als tijdelijke foto vastgelegd. Twee achtergrondprocessen lezen namen en nummers, vergelijken volledige Scryfall-namen en zoeken printings zonder de camera stil te zetten.</p></div>
+
+    <div className="scanner-columns advanced-scanner-columns">
       <div className="scanner-capture-panel">
-        <div className="panel-heading"><div><span className="eyebrow">01 / CAPTURE</span><h3>Scan je kaart</h3></div><span className="camera-live"><i /> LIVE SCAN</span></div>
+        <div className="panel-heading"><div><span className="eyebrow">01 / LIVE CAPTURE</span><h3>Camera blijft scannen</h3></div><span className="camera-live"><i /> LIVE INBOX</span></div>
         <div className="camera-frame">
-          {cameraOn ? <><video ref={videoRef} autoPlay playsInline muted /><canvas ref={overlayRef} className="camera-overlay" /><div className={`camera-card-guide step-${scanStep} ${cardDetection ? 'detected' : ''}`}><span className="guide-highlight" /></div><div className={`camera-detection-pill ${cardDetection ? 'found' : ''}`}><i />{cardDetection ? (stableFor > 850 ? 'AUTOMATISCHE OPNAME' : 'KAART GEVONDEN') : 'PLAATS KAART IN KADER'}</div></> : <div className="camera-placeholder"><div className="camera-placeholder-icon"><Camera size={28} /></div><strong>Houd een kaart in beeld</strong><span>De camera start direct. Plaats de kaart in het kader; autofocus wordt door je telefoon geregeld.</span></div>}
+          {cameraOn ? <><video ref={videoRef} autoPlay playsInline muted /><canvas ref={overlayRef} className="camera-overlay" /><div className={`camera-card-guide step-1 ${cardDetection ? 'detected' : ''}`}><span className="guide-highlight" /></div><div className={`camera-detection-pill ${cardDetection ? 'found' : ''}`}><i />{cardDetection ? (stableFor > 600 ? 'FOTO WORDT VASTGELEGD' : 'KAART GEVONDEN') : 'PLAATS KAART IN KADER'}</div></> : <div className="camera-placeholder"><div className="camera-placeholder-icon"><Camera size={28} /></div><strong>Houd een kaart in beeld</strong><span>De scanner maakt automatisch een foto wanneer de kaart duidelijk en stabiel zichtbaar is. Haal de kaart daarna weg voor de volgende opname.</span></div>}
         </div>
         {cameraOn && <div className="camera-diagnostics"><span><i className={cardDetection ? 'good' : ''} />{visionStatus}</span><small>{focusStatus}</small></div>}
         {cameraError && <div className="inline-error">{cameraError}</div>}
-        {scanQuality && <div className={`scan-quality ${scanQuality.includes('niet gevonden') ? 'warn' : ''}`}><Sparkles size={14} />{scanQuality}</div>}
-        {ocrBusy && <div className="progress-wrap"><div className="progress-label"><span>{scanStep === 1 ? 'Kaartnaam lezen…' : 'Set / collector number lezen…'}</span><b>{Math.round(ocrProgress * 100)}%</b></div><div className="progress-track"><i style={{ width: `${ocrProgress * 100}%` }} /></div></div>}
         <div className="capture-actions">
-          {!cameraOn ? <button className="primary-button" onClick={startCamera}><Camera size={17} /> Open camera</button> : <><button className="primary-button" onClick={captureFrame} disabled={ocrBusy}><ScanLine size={17} /> {scanStep === 1 ? 'Maak handmatig foto' : 'Maak handmatig foto'}</button><button className="secondary-button" onClick={focusNow}><Sparkles size={16} /> Focus</button><button className="secondary-button" onClick={stopCamera}><X size={16} /> Stop</button>{torchAvailable && <button className={`secondary-button ${torchOn ? 'selected' : ''}`} onClick={() => void toggleTorch()}>{torchOn ? 'Torch on' : 'Torch'}</button>}</>}
-          <label className="upload-button"><Upload size={16} /> Upload foto<input type="file" accept="image/*" capture="environment" onChange={(event) => { const file = event.target.files?.[0]; if (file) void recognizeImage(file); event.currentTarget.value = ''; }} /></label>
+          {!cameraOn ? <button className="primary-button" onClick={startCamera}><Camera size={17} /> Open camera</button> : <><button className="primary-button" onClick={() => void captureFrame()} disabled={captureBusyRef.current}><ScanLine size={17} /> Foto in inbox</button><button className="secondary-button" onClick={focusNow}><Sparkles size={16} /> Focus</button><button className="secondary-button" onClick={stopCamera}><X size={16} /> Stop camera</button>{torchAvailable && <button className={`secondary-button ${torchOn ? 'selected' : ''}`} onClick={() => void toggleTorch()}>{torchOn ? 'Torch aan' : 'Torch'}</button>}</>}
+          <label className="upload-button"><Upload size={16} /> Foto uploaden<input type="file" accept="image/*" capture="environment" onChange={(event) => { const file = event.target.files?.[0]; if (file) enqueueSnapshot(file, 'upload'); event.currentTarget.value = ''; }} /></label>
         </div>
-        <div className="scanner-tip"><Sparkles size={15} /><span>Automatisch scannen: houd de kaart ongeveer 0,9 seconde stil. De scanner kiest de scherpste opname. Je kunt ook handmatig een foto maken. {scanStep === 1 ? 'Stap 1 leest de naam; mana value komt van Scryfall.' : 'Stap 2 leest set- en collector number.'}</span></div>
+        <div className="scanner-tip"><Sparkles size={15} /><span>De foto wordt tijdelijk in RAM bewaard; alleen de kleine controleminiatuur blijft tot je de scan weggooit of toevoegt. Kaartfoto's worden niet naar Supabase geüpload. De OCR- en Scryfall-taken lopen los van de camera.</span></div>
       </div>
 
-      <div className="scanner-match-panel">
-        <div className="panel-heading"><div><span className="eyebrow">02 / TWO-STEP RECOGNITION</span><h3>Kaart herkennen</h3></div><span className="step-number">0{scanStep}</span></div>
-        <div className="scan-step-switcher">
-          <button type="button" className={`scan-step-tab ${scanStep === 1 ? 'active' : nameCandidates.length ? 'complete' : ''}`} onClick={() => { setScanStep(1); autoCaptureArmedRef.current = true; stableSinceRef.current = null; lastQuadRef.current = null; setError(''); }}>
-            <span className="scan-step-index">{nameCandidates.length ? <Check size={14} /> : '1'}</span><span><b>Scan naam</b><small>Naam + mana value</small></span>
-          </button>
-          <button type="button" className={`scan-step-tab ${scanStep === 2 ? 'active' : ''}`} disabled={!nameCandidates.length} onClick={() => { setScanStep(2); autoCaptureArmedRef.current = true; stableSinceRef.current = null; lastQuadRef.current = null; setError(''); }}>
-            <span className="scan-step-index">2</span><span><b>Scan set / nummer</b><small>Exacte uitgave</small></span>
-          </button>
+      <div className="scanner-match-panel advanced-scan-status-panel">
+        <div className="panel-heading"><div><span className="eyebrow">02 / BACKGROUND ENGINE</span><h3>Scanprocessen</h3></div><span className="step-number">{processingCount.toString().padStart(2, '0')}</span></div>
+        <div className="scan-engine-stats">
+          <div><strong>{scanJobs.length}</strong><span>in inbox</span></div>
+          <div><strong>{processingCount}</strong><span>bezig</span></div>
+          <div><strong>{readyCount}</strong><span>klaar voor collectie</span></div>
         </div>
-        {scanStep === 1 ? <>
-          <form className="identify-form" onSubmit={handleNameSearch}>
-            <label>1. Scan de kaartnaam<CardSearchInput value={cardName} onChange={(value) => { setCardName(value); setNameCandidates([]); setScanQuality(''); }} onSubmit={(value) => { if (value) void lookupCardName(value); }} placeholder="Bijv. Lightning Bolt (ook met typfouten)" /></label>
-            <p className="scan-helper-text">Maak eerst alleen een opname van de bovenkant. Scryfall haalt daarna de officiële mana cost en mana value op; die kleine symbolen hoeven we dus niet met OCR te lezen.</p>
-            <button className="primary-button full-button" disabled={searching || ocrBusy || !cardName.trim()}>{searching ? 'Kaartnaam zoeken…' : 'Zoek naam + mana value'} <ArrowRight size={17} /></button>
-          </form>
-          {nameCandidates.length > 0 && <div className="name-confirm-card">
-            <img src={nameCandidates[0].image_small || nameCandidates[0].image_normal || ''} alt={nameCandidates[0].name} />
-            <div className="name-confirm-meta"><span className="eyebrow">SCRYFALL CARD MATCH</span><b>{nameCandidates[0].name}</b><span>{nameCandidates[0].mana_cost || 'No mana cost'}</span><strong>Mana value: {nameCandidates[0].mana_value ?? '—'}</strong><small>{nameCandidates[0].type_line || ''}</small></div>
-            <Check className="name-confirm-check" size={19} />
-          </div>}
-          <button type="button" className="primary-button full-button scan-next-step" disabled={!nameCandidates.length} onClick={() => { setScanStep(2); setCollectorNumber(''); setSetCode(''); setMatches([]); setError(''); }}>
-            Naam klopt — scan set / nummer <ArrowRight size={17} />
-          </button>
-        </> : <>
-          <div className="scan-stage-card-summary">
-            <div><span className="eyebrow">STAP 1 BEVESTIGD</span><b>{nameCandidates[0]?.name || cardName}</b><small>{nameCandidates[0]?.mana_cost || 'No mana cost'} · Mana value {nameCandidates[0]?.mana_value ?? '—'}</small></div>
-            <button type="button" className="text-action" onClick={() => { setScanStep(1); autoCaptureArmedRef.current = true; stableSinceRef.current = null; lastQuadRef.current = null; setError(''); }}>Wijzig naam</button>
-          </div>
-          <form className="identify-form" onSubmit={searchPrintings}>
-            <label>2. Scan het collector number<input value={collectorNumber} onChange={(event) => setCollectorNumber(event.target.value)} placeholder="e.g. 123 or 123/280" required /></label>
-            <label>Setcode <span className="optional-label">OPTIONAL</span><input value={setCode} onChange={(event) => setSetCode(event.target.value)} placeholder="e.g. mkm" /></label>
-            <label>Kaarttaal<select value={lang} onChange={(event) => setLang(event.target.value)}><option value="en">English</option><option value="nl">Nederlands</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="it">Italiano</option><option value="es">Español</option><option value="ja">日本語</option><option value="pt">Português</option><option value="zhs">简体中文</option><option value="zht">繁體中文</option><option value="ko">한국어</option><option value="ru">Русский</option></select></label>
-            <button className="primary-button full-button" disabled={searching || !cardName.trim() || !collectorNumber.trim()}>{searching ? 'Exacte printing zoeken…' : 'Zoek exacte uitgave'} <ArrowRight size={17} /></button>
-          </form>
-        </>}
-        {error && <div className="inline-error">{error}</div>}
-        {ocrText && <details className="ocr-details"><summary>OCR-herkenning bekijken ({scanStep === 1 ? 'kaartnaam' : 'set / nummer'})</summary><pre>{ocrText}</pre></details>}
-        {matches.length > 0 && <div className="match-results"><div className="result-label">{matches.length} UITGAVE{matches.length === 1 ? '' : 'N'} GEVONDEN — KIES DE JUISTE</div>
-          {matches.map((card) => <button key={card.id} className={`printing-option ${selected?.id === card.id ? 'chosen' : ''}`} onClick={() => void chooseCard(card)} type="button"><img src={card.image_small || ''} alt="" /><span className="printing-meta"><b>{card.set_name}</b><small>{card.set_code.toUpperCase()} · #{card.collector_number} · {card.lang.toUpperCase()}</small></span><span className="printing-price">{euro(priceFor(card, finish))}</span>{selected?.id === card.id ? <Check size={16} /> : <ArrowRight size={15} />}</button>)}
-        </div>}
+        <div className="scan-engine-list">
+          <div><i className="engine-dot active" /><span><b>OCR-worker pool</b><small>Tot 2 scanjobs tegelijk; zwakke apparaten schakelen OCR terug</small></span></div>
+          <div><i className="engine-dot active" /><span><b>Naamherstel</b><small>Typfouten, gedeeltelijke namen en volledige titelvergelijking</small></span></div>
+          <div><i className="engine-dot active" /><span><b>Printing match</b><small>Set, collector number, taal en exacte Scryfall-ID</small></span></div>
+          <div><i className="engine-dot" /><span><b>Batch-opslag</b><small>Pas na jouw controle worden kaarten aan je collectie toegevoegd</small></span></div>
+        </div>
+        <div className="scan-engine-note"><Clock3 size={15} /><span>Een scan mag meerdere OCR- en zoekrondes krijgen. Zodra er voldoende bewijs is, stopt de analyse eerder; er wordt niet onnodig 40 seconden gewacht.</span></div>
+        {manualMessage && <div className="notice scan-inbox-notice">{manualMessage}</div>}
       </div>
     </div>
-    {chosen && <div className="selected-printing-panel"><div className="selected-image">{(chosen.image_normal || chosen.image_small) && <img src={chosen.image_normal || chosen.image_small || ''} alt={chosen.name} />}</div><div className="selected-content"><span className="eyebrow">03 / ADD TO SCAN ROW</span><h3>{chosen.name}</h3><p>{chosen.mana_cost || 'No mana cost'} · {chosen.type_line || ''}</p><p>{chosen.set_name} · #{chosen.collector_number} · {chosen.lang.toUpperCase()}</p>{chosen.oracle_text && <div className="oracle-preview">{chosen.oracle_text}</div>}<div className="selected-price"><span>SCRYFALL PRICE REFERENCE</span><strong>{euro(priceFor(chosen, finish))}</strong>{chosen.prices_live && <small>API refreshed</small>}</div><div className="finish-picker"><span>Finish</span>{availableFinishes.map((item) => <button key={item} className={finish === item ? 'finish-choice active' : 'finish-choice'} onClick={() => setFinish(item as Finish)}>{item}</button>)}</div><button className="primary-button add-card-button" onClick={queueChosenCard}><Plus size={17} /> Add to scan row</button></div></div>}
-    <div className="scan-queue-panel">
-      <div className="scan-queue-heading"><div><span className="eyebrow">04 / REVIEW BEFORE SAVING</span><h3>Scan row <span>{scanQueue.length} {scanQueue.length === 1 ? 'card' : 'cards'}</span></h3></div><div className="scan-queue-actions"><button className="text-action" onClick={() => setScanQueue([])} disabled={!scanQueue.length || savingQueue}>Clear row</button><button className="primary-button" onClick={() => void commitQueue()} disabled={!scanQueue.length || savingQueue}>{savingQueue ? 'Adding…' : `Add ${scanQueue.length || ''} to collection`} <Check size={16} /></button></div></div>
-      {scanQueue.length ? <div className="scan-queue-strip">{scanQueue.map((item, index) => <article className="scan-queue-card" key={item.key}><span className="scan-queue-index">{index + 1}</span><img src={item.card.image_small || item.card.image_normal || ''} alt={item.card.name} /><div className="scan-queue-meta"><b title={item.card.name}>{item.card.name}</b><small>{item.card.set_code.toUpperCase()} · #{item.card.collector_number}</small><small>{item.finish} · {euro(priceFor(item.card, item.finish))}</small></div><button className="queue-remove" onClick={() => setScanQueue((current) => current.filter((entry) => entry.key !== item.key))} aria-label={`Verwijder ${item.card.name} uit scanrij`}><X size={14} /></button></article>)}</div> : <div className="scan-queue-empty"><Layers3 size={18} /><span>Scan kaart voor kaart. Elke herkende printing verschijnt hier; controleer de hele rij en voeg alles in één keer toe.</span></div>}
+
+    <div className="scan-inbox-panel">
+      <div className="scan-inbox-heading">
+        <div><span className="eyebrow">03 / REVIEW IN ANY ORDER</span><h3>Scan-inbox <span>{scanJobs.length} kaarten</span></h3><p>Je kunt oudere resultaten openen, corrigeren of verwijderen terwijl nieuwe kaarten worden verwerkt.</p></div>
+        <div className="scan-queue-actions"><button className="text-action" onClick={() => { scanJobs.filter((job) => job.status === 'ready').forEach((job) => removeJob(job.id)); }} disabled={!readyCount || savingQueue}>Verwijder goedgekeurde</button><button className="primary-button" onClick={() => void commitReadyJobs()} disabled={!readyCount || savingQueue}>{savingQueue ? 'Opslaan…' : `Voeg ${readyCount} goedgekeurde kaarten toe`} <Check size={16} /></button></div>
+      </div>
+      {!scanJobs.length ? <div className="scan-queue-empty advanced-empty"><Layers3 size={19} /><span>Je inbox is leeg. Start de camera en houd de eerste kaart even stil. Iedere foto wordt hier een aparte controlekaart.</span></div> : <div className="scan-inbox-list">
+        {scanJobs.map((job, index) => {
+          const finishOptions = job.selectedPrinting?.finishes?.length ? job.selectedPrinting.finishes : ['nonfoil'];
+          const swipeProps = {
+            onTouchStart: (event: TouchEvent<HTMLElement>) => { const touch = event.touches[0]; touchStartRef.current = { id: job.id, x: touch.clientX, y: touch.clientY }; },
+            onTouchEnd: (event: TouchEvent<HTMLElement>) => {
+              const start = touchStartRef.current;
+              if (!start || start.id !== job.id) return;
+              const touch = event.changedTouches[0];
+              const dx = touch.clientX - start.x;
+              const dy = touch.clientY - start.y;
+              if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.25) setJobStep(job.id, dx < 0 ? 2 : 1);
+              touchStartRef.current = null;
+            },
+          };
+          return <article className={`scan-inbox-card status-${job.status}`} key={job.id} {...swipeProps}>
+            <div className="scan-inbox-card-top">
+              <div className="scan-inbox-card-ident"><span className="scan-inbox-number">{String(index + 1).padStart(2, '0')}</span><span className={`scan-status-chip ${job.status}`}>{job.status === 'queued' ? 'IN WACHTRIJ' : job.status === 'processing' ? 'ANALYSE BEZIG' : job.status === 'ready' ? 'KLAAR VOOR OPSLAAN' : job.status === 'error' ? 'CONTROLE NODIG' : 'CONTROLEER MATCH'}</span><small>{new Date(job.createdAt).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</small></div>
+              <button className="queue-remove" onClick={() => removeJob(job.id)} aria-label="Verwijder deze scan"><X size={15} /></button>
+            </div>
+            <div className="scan-inbox-card-body">
+              <div className="scan-inbox-photo"><img src={job.previewUrl} alt="Tijdelijke opname van gescande kaart" /></div>
+              <div className="scan-inbox-main">
+                <div className="scan-inbox-card-title"><div><b>{job.selectedPrinting?.name || job.selectedName || job.recognizedName || 'Kaart wordt herkend…'}</b><small>{job.selectedPrinting ? `${job.selectedPrinting.set_name} · ${job.selectedPrinting.set_code.toUpperCase()} · #${job.selectedPrinting.collector_number}` : job.stage}</small></div>{job.elapsedMs > 0 && <small>{(job.elapsedMs / 1000).toFixed(1)}s</small>}</div>
+                {(job.status === 'queued' || job.status === 'processing') && <div className="scan-job-progress"><div><span>{job.stage}</span><b>{Math.round(job.progress * 100)}%</b></div><i><span style={{ width: `${Math.round(job.progress * 100)}%` }} /></i></div>}
+                {job.status === 'ready' && job.selectedPrinting && <div className="scan-ready-meta"><span>{job.selectedPrinting.mana_cost || 'No mana cost'} · Mana value {job.selectedPrinting.mana_value ?? '—'}</span><strong>{euro(priceFor(job.selectedPrinting, job.finish))}</strong></div>}
+                {job.message && <p className={`scan-job-message ${job.status === 'error' ? 'error' : ''}`}>{job.message}</p>}
+                {(job.status === 'review' || job.status === 'ready' || job.status === 'error') && <div className="scan-job-step-switch">
+                  <button type="button" className={job.activeStep === 1 ? 'active' : ''} onClick={() => setJobStep(job.id, 1)}><b>Stap 1</b><small>Naam</small></button>
+                  <button type="button" className={job.activeStep === 2 ? 'active' : ''} onClick={() => setJobStep(job.id, 2)} disabled={!job.selectedName && !job.recognizedName}><b>Stap 2</b><small>Uitgave / foil</small></button>
+                  <span className="scan-swipe-hint">← swipe →</span>
+                </div>}
+
+                {(job.status === 'review' || job.status === 'error' || job.status === 'ready') && job.activeStep === 1 && <div className="scan-job-step-content">
+                  <label className="scan-job-field">Volledige kaartnaam<input value={job.selectedName || job.recognizedName} onChange={(event) => updateJob(job.id, { selectedName: event.target.value, status: 'review', selectedPrinting: null, printings: [] })} placeholder="Bijv. Dain Ironfoot" /></label>
+                  <div className="scan-job-actions"><button className="secondary-button" type="button" onClick={() => void searchNameForJob(job.id)}>Zoek / herstel naam</button><button className="primary-button" type="button" onClick={() => setJobStep(job.id, 2)} disabled={!job.selectedName.trim() && !job.recognizedName.trim()}>Verder naar stap 2 <ArrowRight size={15} /></button></div>
+                  {job.options.length > 0 && <div className="scan-name-options"><small>SCRYFALL SUGGESTIONS · {job.options.length} MATCHES</small>{job.options.map((option) => <button key={option.name} type="button" className={`scan-name-option ${job.selectedName === option.name ? 'active' : ''}`} onClick={() => selectNameOption(job.id, option)}>{option.preview?.image_small && <img src={option.preview.image_small} alt="" />}<span><b>{option.name}</b><small>{option.preview?.mana_cost || 'No mana cost'} · mana value {option.preview?.mana_value ?? '—'}</small></span><span className="scan-name-score">{Math.round(option.score * 100)}%</span></button>)}</div>}
+                  <details className="scan-ocr-debug"><summary>OCR-bewijs bekijken</summary><div><b>Titel:</b><pre>{job.nameText || 'Geen tekst gelezen'}</pre><b>Collector:</b><pre>{job.numberText || 'Geen tekst gelezen'}</pre></div></details>
+                </div>}
+
+                {(job.status === 'review' || job.status === 'error' || job.status === 'ready') && job.activeStep === 2 && <div className="scan-job-step-content">
+                  <div className="scan-job-step-two-head"><span>Exacte uitgave zoeken</span><button type="button" className="text-action" onClick={() => setJobStep(job.id, 1)}>Terug naar naam</button></div>
+                  <div className="scan-print-fields">
+                    <label className="scan-job-field">Collector number<input value={job.collectorNumber} onChange={(event) => updateJob(job.id, { collectorNumber: event.target.value, status: job.status === 'ready' ? 'review' : job.status, selectedPrinting: null, printings: [] })} placeholder="Bijv. 123 of 123a" /></label>
+                    <label className="scan-job-field">Setcode<input value={job.setCode} onChange={(event) => updateJob(job.id, { setCode: event.target.value, status: job.status === 'ready' ? 'review' : job.status, selectedPrinting: null, printings: [] })} placeholder="Optioneel" /></label>
+                    <label className="scan-job-field">Taal<select value={job.lang} onChange={(event) => updateJob(job.id, { lang: event.target.value, status: job.status === 'ready' ? 'review' : job.status, selectedPrinting: null, printings: [] })}><option value="en">English</option><option value="nl">Nederlands</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="it">Italiano</option><option value="es">Español</option><option value="ja">日本語</option><option value="pt">Português</option><option value="zhs">简体中文</option><option value="zht">繁體中文</option><option value="ko">한국어</option><option value="ru">Русский</option></select></label>
+                    <button className="secondary-button scan-find-printings" type="button" onClick={() => void searchPrintingsForJob(job.id)}><Search size={14} /> Zoek uitgaven</button>
+                  </div>
+                  {job.printings.length > 0 && <div className="scan-printing-list"><small>{job.printings.length} PRINTING{job.printings.length === 1 ? '' : 'S'} · KIES DE JUISTE</small>{job.printings.slice(0, 24).map((card) => <div key={card.id} className={`scan-printing-line ${job.selectedPrinting?.id === card.id ? 'chosen' : ''}`}><button type="button" className="scan-printing-pick" onClick={() => selectPrinting(job.id, card)}><img src={card.image_small || ''} alt="" /><span><b>{card.set_name}</b><small>{card.set_code.toUpperCase()} · #{card.collector_number} · {card.lang.toUpperCase()} · {card.released_at || '—'}</small></span><strong>{euro(priceFor(card, card.finishes?.includes('nonfoil') ? 'nonfoil' : card.finishes?.[0] || 'nonfoil'))}</strong>{job.selectedPrinting?.id === card.id && <Check size={15} />}</button></div>)}</div>}
+                  {job.selectedPrinting && <div className="scan-finish-control"><div><b>{job.selectedPrinting.name}</b><small>{job.selectedPrinting.set_name} · #{job.selectedPrinting.collector_number}</small></div><div className="finish-picker"><span>Finish</span>{(['nonfoil', 'foil', 'etched'] as Finish[]).map((finish) => <button key={finish} disabled={!finishOptions.includes(finish)} className={`finish-choice ${job.finish === finish ? 'active' : ''}`} onClick={() => updateJob(job.id, { finish })}>{finish === 'nonfoil' ? 'Nonfoil' : finish === 'foil' ? 'Foil' : 'Etched'}</button>)}</div><div className="scan-finish-price">{euro(priceFor(job.selectedPrinting, job.finish))}</div><span className="scan-ready-confirm"><Check size={14} /> Geselecteerd — staat klaar voor batch-opslag</span></div>}
+                </div>}
+              </div>
+            </div>
+          </article>;
+        })}
+      </div>}
     </div>
+    <div className="catalog-footnote">Kaartfoto's worden alleen tijdelijk in het browsergeheugen verwerkt. De collectie bewaart de Scryfall-ID, finish en hoeveelheid. Twee OCR-workers zijn het maximum; zwakkere apparaten gebruiken automatisch één worker om geheugen te sparen.</div>
   </section>;
 }
+
 
 interface DeckLine { quantity: number; name: string; match?: CardRecord; owned?: number; status: 'pending' | 'found' | 'missing' }
 function DeckChecker({ items }: { items: { row: CollectionRow; card: CardRecord }[] }) {

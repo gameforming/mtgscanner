@@ -69,8 +69,11 @@ De collectie heeft één database-rij per unieke combinatie van gebruiker + Scry
 - Kaarten herkennen met camera of foto.
 - OCR leest zowel kaartnaam als collector number onderaan de kaart.
 - Printing-kandidaten tonen set, nummer, taal en afbeelding.
-- Meerdere kaarten achter elkaar scannen; ze verschijnen eerst in de controle-rij onderaan.
-- Kaarten uit de rij verwijderen/controleren en daarna met één knop gezamenlijk toevoegen.
+- Multi-capture inbox: elke stabiele kaart wordt direct als tijdelijke foto vastgelegd, zonder te wachten op OCR.
+- Twee achtergrond-scanjobs tegelijk op geschikte hardware; de OCR-worker schaalt terug op apparaten met minder CPU-cores.
+- Meerdere OCR-beeldvarianten, kaartnaamherstel voor afgekorte/onjuiste titels, Scryfall-suggesties en exacte printingcontrole.
+- Elke scan heeft stap 1 (kaartnaam) en stap 2 (set/collector number); je kunt oudere scans ondertussen beoordelen, verwijderen of via swipe tussen stappen wisselen.
+- Elke goedgekeurde printing heeft een aparte nonfoil/foil/etched-keuze en wordt pas na jouw batchbevestiging opgeslagen.
 - Dubbele kaarten worden automatisch samengevoegd tot een quantity.
 - Deck checker en extra collectie-tools.
 - Mobile-first ontwerp.
@@ -102,3 +105,25 @@ Open de lokale URL die Vite toont. De camera werkt op localhost of op een websit
 **Hoe nauwkeurig is de scanner?** OCR leest de naam en het collector number uit de foto. Bij meerdere mogelijke printings controleer je de lijst met matches. De app voegt niets toe totdat je de volledige scanrij bevestigt.
 
 **Wordt de collectie publiek?** Nee. De Supabase Row Level Security-regels beperken lezen en wijzigen tot de ingelogde gebruiker die de collectie bezit.
+
+
+## Multi-capture scanner (v0.3)
+
+De camera-opname en de herkenning zijn nu gescheiden. Zodra een kaart stabiel in beeld staat, maakt de camera een korte reeks beelden, kiest de scherpste foto en zet die als Blob in een tijdelijke scan-inbox. Daarna kan de camera opnieuw een kaart opnemen terwijl de achtergrondwachtrij OCR en Scryfall verwerkt.
+
+De wachtrij voert kaartnaam- en collector-number-OCR uit met meerdere uitsneden/beeldverbeteringen. Daarna worden de herkende tekst en Scryfall-autocomplete/fuzzy-namen gerankt en worden printings vergeleken. Tot twee scanjobs kunnen tegelijk actief zijn; de OCR-workerpool gebruikt maximaal twee workers op apparaten met ten minste vier gerapporteerde CPU-cores en valt terug naar één worker op zwakkere apparaten.
+
+Elke scan blijft apart controleerbaar. Gebruik de tabbladen **Stap 1** en **Stap 2** of veeg horizontaal over een scan om tussen naam en exacte uitgave te wisselen. Vul collector number/setcode aan, kies de juiste printing, kies nonfoil/foil/etched en verwijder scans die niet kloppen. De knop boven de inbox voegt alleen de scans met status **KLAAR VOOR OPSLAAN** toe.
+
+**Privacy en geheugen:** de originele camerafoto blijft alleen in browsergeheugen zolang de scan wordt verwerkt. Daarna blijft een kleine review-miniatuur tot de gebruiker de scan verwijdert of opslaat. Er worden geen foto's of OCR-beelden naar Supabase gestuurd. Supabase ontvangt alleen de gekozen Scryfall-ID, finish en quantity via de bestaande batchfunctie. De scan-inbox verdwijnt wanneer de pagina wordt gesloten/ververst; nog niet goedgekeurde scans zijn dus niet persistent.
+
+De herkenningsduur is variabel. De pipeline draait meerdere OCR- en cataloguscontroles en stopt zodra er voldoende kandidaten zijn; hij wacht niet kunstmatig 30–40 seconden. Een langzame laptop of Scryfall-verbinding kan meer tijd nodig hebben.
+
+### Multi-capture geheugen- en wachtrijdetails
+
+- Een opname wordt als `Blob` in het geheugen verwerkt. Grote uploads worden vóór OCR maximaal 1800 pixels aan de langste zijde en als JPEG geoptimaliseerd om RAM-gebruik te begrenzen.
+- De scan-inbox accepteert maximaal 18 open scans tegelijk. Tot twee OCR-/Scryfall-scanjobs lopen parallel; extra scans wachten in de begrensde wachtrij.
+- Een scan die nog in de wachtrij staat kan worden verwijderd zonder dat OCR alsnog start. Een al actieve OCR-run wordt niet afgebroken, maar het verwijderde resultaat wordt genegeerd en niet opgeslagen.
+- De controleminiatuur is kleiner dan de oorspronkelijke foto. Zodra OCR klaar is, wordt de oorspronkelijke werk-Blob vrijgegeven wanneer de browser die niet meer nodig heeft.
+- De verwerking wacht niet standaard 30–40 seconden. Ze voert de beeldvarianten, OCR-consensus en Scryfall-vergelijkingen uit en stopt eerder zodra er een voldoende goede kandidaat is. Op tragere apparaten of bij een moeilijke foto kan het langer duren.
+- Extra capture trigger: een kleine 12×17-grijswaardesignatuur vergelijkt de huidige kaart met de laatst gefotografeerde kaart. Daardoor kan een nieuwe kaart worden opgenomen als je hem direct voor de vorige houdt, ook wanneer er geen volledig leeg camerabeeld tussen zit. De handtekening bevat geen opgeslagen afbeelding en wordt alleen in RAM bijgehouden.

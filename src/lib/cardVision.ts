@@ -139,6 +139,47 @@ function findCardBoundsAnyRotation(canvas: HTMLCanvasElement): { bounds: Bounds;
   return portrait ? { bounds: portrait, rotated: false } : null;
 }
 
+/**
+ * Tiny normalized visual signature used to notice when a new card replaces
+ * the previous card without an empty frame between them. It samples only a
+ * 12x17 thumbnail-sized grid, so it is cheap enough for the capture loop.
+ */
+export function sampleCardFingerprint(video: HTMLVideoElement, quad: CardQuad): Uint8Array | null {
+  if (!video.videoWidth || !video.videoHeight) return null;
+  const xs = quad.points.map((point) => point.x);
+  const ys = quad.points.map((point) => point.y);
+  const left = Math.max(0, Math.min(...xs));
+  const top = Math.max(0, Math.min(...ys));
+  const right = Math.min(video.videoWidth, Math.max(...xs));
+  const bottom = Math.min(video.videoHeight, Math.max(...ys));
+  const width = right - left;
+  const height = bottom - top;
+  if (width < 24 || height < 24) return null;
+  const sample = document.createElement('canvas');
+  sample.width = 12;
+  sample.height = 17;
+  const context = sample.getContext('2d', { willReadFrequently: true });
+  if (!context) return null;
+  try {
+    context.drawImage(video, left, top, width, height, 0, 0, sample.width, sample.height);
+    const pixels = context.getImageData(0, 0, sample.width, sample.height).data;
+    const fingerprint = new Uint8Array(sample.width * sample.height);
+    for (let source = 0, target = 0; source < pixels.length; source += 4, target++) {
+      fingerprint[target] = Math.round(pixels[source] * .299 + pixels[source + 1] * .587 + pixels[source + 2] * .114);
+    }
+    return fingerprint;
+  } catch {
+    return null;
+  }
+}
+
+export function cardFingerprintDifference(left: Uint8Array, right: Uint8Array): number {
+  if (left.length !== right.length || !left.length) return 1;
+  let total = 0;
+  for (let index = 0; index < left.length; index++) total += Math.abs(left[index] - right[index]);
+  return total / left.length / 255;
+}
+
 export async function detectCardInVideo(video: HTMLVideoElement): Promise<CardQuad | null> {
   if (!video.videoWidth || !video.videoHeight || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return null;
   try {
