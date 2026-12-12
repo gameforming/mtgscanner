@@ -230,3 +230,28 @@
   .ocr-engine-banner-top strong { flex: 1 1 calc(100% - 25px); }
   .ocr-engine-state { margin-left: 18px; }
 }
+
+
+/* Clear, accessible controls for deleting temporary scan photos. */
+.scan-queue-actions{flex-wrap:wrap}
+.scan-delete-all{display:inline-flex;align-items:center;gap:6px;color:#ff9da5}
+.scan-delete-all:hover:not(:disabled){color:#ffd2d5}
+.scan-photo-delete{width:100%;margin-top:7px;min-height:34px;display:flex;align-items:center;justify-content:center;gap:7px;border:1px solid rgba(255,140,146,.34);border-radius:7px;background:rgba(125,43,57,.16);color:#ffabb2;font-size:10px;font-weight:600}
+.scan-photo-delete:hover{border-color:rgba(255,140,146,.65);background:rgba(125,43,57,.28);color:#ffe0e2}
+@media(max-width:600px){.scan-queue-actions{width:100%;justify-content:flex-start}.scan-queue-actions .scan-delete-all{min-height:34px;padding:0 8px;font-size:9px}.scan-queue-actions .text-action{font-size:9px}.scan-photo-delete{min-height:38px;font-size:11px}}
+
+
+/* v0.4.2: explicit card approvals, five-task inbox and capture feedback */
+.scan-engine-stats{grid-template-columns:repeat(4,minmax(0,1fr))}
+.scan-approve-all{min-height:36px;padding:0 10px;font-size:10px;white-space:nowrap}
+.scan-approve-one{min-height:37px;padding:0 12px;justify-content:center;font-size:10px}
+.scan-approval-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.scan-reopen-approval{font-size:9px;white-space:nowrap}
+.scan-finish-control .scan-approval-row{margin-top:2px}
+@media(max-width:600px){
+  .scan-engine-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .scan-approve-all{width:100%;justify-content:center;white-space:normal}
+  .scan-approval-row{align-items:flex-start;flex-direction:column}
+}
+@media(max-width:850px){.scan-queue-actions .scan-approve-all{white-space:normal}}
+@media(max-width:600px){.scan-inbox-heading .scan-queue-actions{display:flex;flex-direction:column;align-items:stretch}.scan-inbox-heading .scan-queue-actions>button{width:100%;justify-content:center}.scan-engine-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}

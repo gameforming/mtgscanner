@@ -53,7 +53,25 @@ let status: PaddleOcrStatus = {
 let enginePromise: Promise<PaddleEngine> | null = null;
 let activeEngine: PaddleEngine | null = null;
 let activeRuntime: 'worker' | 'main' = 'worker';
-let predictionQueue: Promise<void> = Promise.resolve();
+type PredictionRequest = {
+  images: Blob[];
+  results: (PaddleOcrImageResult | undefined)[];
+  remaining: number;
+  settled: boolean;
+  resolve: (value: PaddleOcrImageResult[]) => void;
+  reject: (reason?: unknown) => void;
+};
+
+type PredictionItem = { request: PredictionRequest; index: number; image: Blob };
+
+// One local ONNX worker is shared by up to five scan jobs. Requests arriving
+// within a short window are combined into a single predict() batch instead of
+// spawning five copies of the model (which would multiply RAM usage).
+const pendingPredictions: PredictionRequest[] = [];
+const PREDICTION_BATCH_WINDOW_MS = 18;
+const PREDICTION_BATCH_MAX_IMAGES = 12;
+let predictionFlushTimer: number | null = null;
+let predictionFlushRunning = false;
 const listeners = new Set<(next: PaddleOcrStatus) => void>();
 
 function publish(next: Partial<PaddleOcrStatus>) {
@@ -279,12 +297,67 @@ function ensureEngine(): Promise<PaddleEngine> {
   return enginePromise;
 }
 
-export async function runPaddleOcr(images: Blob[]): Promise<PaddleOcrImageResult[]> {
-  const run = predictionQueue.then(async () => {
+function schedulePredictionFlush() {
+  if (predictionFlushRunning || predictionFlushTimer !== null || !pendingPredictions.length) return;
+  predictionFlushTimer = window.setTimeout(() => {
+    predictionFlushTimer = null;
+    void flushPredictionRequests();
+  }, PREDICTION_BATCH_WINDOW_MS);
+}
+
+async function flushPredictionRequests() {
+  if (predictionFlushRunning || !pendingPredictions.length) return;
+  predictionFlushRunning = true;
+  const requests = pendingPredictions.splice(0, pendingPredictions.length);
+  try {
     const engine = await ensureEngine();
-    const output = await engine.predict(images, PREDICT_OPTIONS);
-    return output as unknown as PaddleOcrImageResult[];
+    const items: PredictionItem[] = requests.flatMap((request) =>
+      request.images.map((image, index) => ({ request, index, image })),
+    );
+
+    for (let cursor = 0; cursor < items.length; cursor += PREDICTION_BATCH_MAX_IMAGES) {
+      const chunk = items.slice(cursor, cursor + PREDICTION_BATCH_MAX_IMAGES);
+      const output = await engine.predict(chunk.map((item) => item.image), PREDICT_OPTIONS) as unknown as PaddleOcrImageResult[];
+      if (output.length !== chunk.length) {
+        throw new Error(`OCR-batch gaf ${output.length} resultaten terug voor ${chunk.length} afbeeldingen.`);
+      }
+      const completedCounts = new Map<PredictionRequest, number>();
+      chunk.forEach((item, index) => {
+        item.request.results[item.index] = output[index];
+        completedCounts.set(item.request, (completedCounts.get(item.request) || 0) + 1);
+      });
+      completedCounts.forEach((count, request) => {
+        request.remaining -= count;
+        if (request.remaining === 0 && !request.settled) {
+          request.settled = true;
+          request.resolve(request.results as PaddleOcrImageResult[]);
+        }
+      });
+    }
+  } catch (error) {
+    requests.forEach((request) => {
+      if (!request.settled) {
+        request.settled = true;
+        request.reject(error);
+      }
+    });
+  } finally {
+    predictionFlushRunning = false;
+    if (pendingPredictions.length) schedulePredictionFlush();
+  }
+}
+
+export function runPaddleOcr(images: Blob[]): Promise<PaddleOcrImageResult[]> {
+  if (!images.length) return Promise.resolve([]);
+  return new Promise((resolve, reject) => {
+    pendingPredictions.push({
+      images,
+      results: new Array<PaddleOcrImageResult | undefined>(images.length),
+      remaining: images.length,
+      settled: false,
+      resolve,
+      reject,
+    });
+    schedulePredictionFlush();
   });
-  predictionQueue = run.then(() => undefined, () => undefined);
-  return run;
 }

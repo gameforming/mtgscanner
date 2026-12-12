@@ -6,7 +6,7 @@ export class ScanJobQueue {
   private active = 0;
   private closed = false;
 
-  constructor(private readonly concurrency = 2) {}
+  constructor(private readonly concurrency = 5) {}
 
   enqueue(task: () => Promise<void>): () => void {
     const entry: QueueEntry = { task, started: false, cancelled: false };

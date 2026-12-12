@@ -386,6 +386,46 @@ export async function focusCameraTrack(track: MediaStreamTrack): Promise<{ autof
   return { autofocus, torch };
 }
 
+/**
+ * Re-triggers focus immediately before each capture where the camera exposes
+ * single-shot autofocus. It always restores continuous autofocus afterwards.
+ * Cameras without manual focus controls keep using their own built-in AF.
+ */
+export async function refocusCameraTrack(track: MediaStreamTrack): Promise<'single-shot' | 'continuous' | 'device-default'> {
+  try {
+    const capable = track as MediaStreamTrack & { getCapabilities?: () => Record<string, unknown> };
+    const caps = (capable.getCapabilities?.() || {}) as Record<string, unknown>;
+    const modes = Array.isArray(caps.focusMode) ? caps.focusMode as string[] : [];
+    if (modes.includes('single-shot')) {
+      const singleShot = track.applyConstraints({
+        ...track.getConstraints(),
+        advanced: [{ focusMode: 'single-shot' } as MediaTrackConstraintSet],
+      });
+      await withTimeout(singleShot, 650, undefined);
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 180));
+      if (modes.includes('continuous')) {
+        const continuous = track.applyConstraints({
+          ...track.getConstraints(),
+          advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+        });
+        await withTimeout(continuous, 650, undefined);
+      }
+      return 'single-shot';
+    }
+    if (modes.includes('continuous')) {
+      const continuous = track.applyConstraints({
+        ...track.getConstraints(),
+        advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+      });
+      await withTimeout(continuous, 650, undefined);
+      return 'continuous';
+    }
+  } catch (error) {
+    console.info('Camera autofocus uses its built-in mode.', error);
+  }
+  return 'device-default';
+}
+
 export async function setCameraTorch(track: MediaStreamTrack, enabled: boolean): Promise<boolean> {
   try {
     const apply = track.applyConstraints({ ...track.getConstraints(), advanced: [{ torch: enabled } as MediaTrackConstraintSet] });

@@ -3,7 +3,7 @@ import type { FormEvent, ReactNode, TouchEvent } from 'react';
 import {
   ArrowDownUp, ArrowLeft, ArrowRight, BarChart3, Camera, Check, ChevronDown,
   CircleHelp, ClipboardList, Layers3, LogOut, Minus, Plus, Search, Settings2,
-  ShieldCheck, Sparkles, Upload, Wallet, X, ScanLine, Library, SlidersHorizontal, Clock3,
+  ShieldCheck, Sparkles, Upload, Wallet, X, ScanLine, Library, SlidersHorizontal, Clock3, Trash2,
 } from 'lucide-react';
 import { apiConfigured, euro, getCardsByIds, getCardSuggestions, priceFor, resolvePrint, searchCards } from './lib/api';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
@@ -14,7 +14,7 @@ import { normalizeCardName, rankCardNames, scoreCardName } from './lib/scanMatch
 import { ScanJobQueue } from './lib/scanJobQueue';
 import { createScanThumbnail } from './lib/scanThumbnail';
 import { normalizeScanImage } from './lib/scanImageMemory';
-import { captureSharpestVideoFrame, cardFingerprintDifference, detectCardInVideo, focusCameraTrack, sampleCardFingerprint, setCameraTorch } from './lib/cardVision';
+import { captureSharpestVideoFrame, cardFingerprintDifference, detectCardInVideo, focusCameraTrack, refocusCameraTrack, sampleCardFingerprint, setCameraTorch } from './lib/cardVision';
 import type { CardQuad } from './lib/cardVision';
 import { measureCardMotion } from './lib/scanMotion';
 import type { CardRecord, CollectionRow, Finish } from './types';
@@ -489,7 +489,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
   useEffect(() => {
     const unsubscribeOcr = subscribeCardOcrStatus(setOcrStatus);
     mountedRef.current = true;
-    queueRef.current = new ScanJobQueue(2);
+    queueRef.current = new ScanJobQueue(5);
     return () => {
       unsubscribeOcr();
       mountedRef.current = false;
@@ -580,67 +580,64 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
       sharpness: 0, nameConfidence: 0, elapsedMs: 0, message: '',
     };
     updateJobs((current) => [...current, job]);
-    setManualMessage('Foto vastgelegd in tijdelijk geheugen. De camera blijft beschikbaar terwijl de foto wordt geoptimaliseerd en op de achtergrond wordt onderzocht.');
+    setManualMessage(source === 'camera'
+      ? 'Foto gemaakt — leg de volgende kaart voor. Deze opname wordt ondertussen op de achtergrond verwerkt.'
+      : 'Foto toegevoegd — je kunt ondertussen een volgende kaart scannen.');
 
-    // Normalize large uploads and make a small preview before queuing OCR. The
-    // original full-resolution object URL is released as soon as the preview exists.
-    void (async () => {
+    const queue = queueRef.current;
+    if (!queue) {
+      updateJob(id, { status: 'error', stage: 'Scanwachtrij niet beschikbaar', message: 'Herlaad de scanner en probeer opnieuw.' });
+      return;
+    }
+
+    // Image normalization, thumbnail creation, OCR and Scryfall lookup all run
+    // inside the same bounded queue. This guarantees that at most five complete
+    // card jobs consume CPU/RAM at once, not just the final OCR step.
+    const cancel = queue.enqueue(async () => {
+      if (!mountedRef.current || !getJob(id)) return;
+      const startedAt = performance.now();
+      updateJob(id, { status: 'processing', stage: 'Foto optimaliseren en verkleinen', progress: .01 });
       let workingBlob = sourceBlob;
       try {
-        workingBlob = await normalizeScanImage(sourceBlob);
-      } catch (error) {
-        console.info('Originele scanfoto wordt gebruikt; optimaliseren is overgeslagen.', error);
-      }
-      if (!mountedRef.current || !getJob(id)) {
-        URL.revokeObjectURL(previewUrl);
-        return;
-      }
-
-      const thumbnail = await createScanThumbnail(workingBlob).catch(() => workingBlob);
-      const thumbnailUrl = URL.createObjectURL(thumbnail);
-      const currentPreviewUrl = getJob(id)?.previewUrl;
-      if (!getJob(id)) {
-        URL.revokeObjectURL(thumbnailUrl);
-        if (currentPreviewUrl) URL.revokeObjectURL(currentPreviewUrl);
-        return;
-      }
-      if (currentPreviewUrl) URL.revokeObjectURL(currentPreviewUrl);
-      updateJob(id, { previewUrl: thumbnailUrl, stage: 'Foto geoptimaliseerd — achtergrondanalyse start', progress: .01 });
-
-      const cancel = queueRef.current?.enqueue(async () => {
-        if (!mountedRef.current || !getJob(id)) return;
-        updateJob(id, { status: 'processing', stage: 'PP-OCRv6 achtergrondanalyse gestart', progress: .02 });
-        const startedAt = performance.now();
         try {
-          const result = await processScanImage(workingBlob, (progress, stage) => {
-            if (mountedRef.current && getJob(id)) updateJob(id, { status: 'processing', progress, stage });
-          });
-          if (!mountedRef.current || !getJob(id)) return;
-          updateJob(id, {
-            status: 'review', progress: 1, stage: 'Analyse afgerond — controleer de match',
-            recognizedName: result.recognizedName, selectedName: result.options[0]?.name || result.recognizedName,
-            collectorNumber: result.collectorNumber, nameText: result.nameText, numberText: result.numberText,
-            options: result.options, printings: result.printings, sharpness: result.sharpness,
-            nameConfidence: result.nameConfidence, elapsedMs: result.elapsedMs || performance.now() - startedAt,
-            message: result.notices.join(' '), activeStep: 1,
-          });
-        } catch (caught) {
-          if (mountedRef.current && getJob(id)) updateJob(id, {
-            status: 'error', stage: 'Scananalyse mislukt', progress: 0,
-            message: caught instanceof Error ? caught.message : 'Onbekende fout bij de achtergrondscan.',
-          });
-        } finally {
-          cancelQueuedRef.current.delete(id);
+          workingBlob = await normalizeScanImage(sourceBlob);
+        } catch (error) {
+          console.info('Originele scanfoto wordt gebruikt; optimaliseren is overgeslagen.', error);
         }
-      });
-      if (cancel) cancelQueuedRef.current.set(id, cancel);
-    })().catch((caught) => {
-      if (mountedRef.current && getJob(id)) updateJob(id, {
-        status: 'error', stage: 'Foto voorbereiden mislukt', progress: 0,
-        message: caught instanceof Error ? caught.message : 'Foto kon niet voor de achtergrondscan worden voorbereid.',
-      });
-      if (!getJob(id)) URL.revokeObjectURL(previewUrl);
+        if (!mountedRef.current || !getJob(id)) return;
+
+        const thumbnail = await createScanThumbnail(workingBlob).catch(() => workingBlob);
+        const thumbnailUrl = URL.createObjectURL(thumbnail);
+        const currentPreviewUrl = getJob(id)?.previewUrl;
+        if (!mountedRef.current || !getJob(id)) {
+          URL.revokeObjectURL(thumbnailUrl);
+          return;
+        }
+        if (currentPreviewUrl) URL.revokeObjectURL(currentPreviewUrl);
+        updateJob(id, { previewUrl: thumbnailUrl, stage: 'Foto geoptimaliseerd — PP-OCRv6 start', progress: .03 });
+
+        const result = await processScanImage(workingBlob, (progress, stage) => {
+          if (mountedRef.current && getJob(id)) updateJob(id, { status: 'processing', progress, stage });
+        });
+        if (!mountedRef.current || !getJob(id)) return;
+        updateJob(id, {
+          status: 'review', progress: 1, stage: 'Analyse afgerond — controleer de match',
+          recognizedName: result.recognizedName, selectedName: result.options[0]?.name || result.recognizedName,
+          collectorNumber: result.collectorNumber, nameText: result.nameText, numberText: result.numberText,
+          options: result.options, printings: result.printings, sharpness: result.sharpness,
+          nameConfidence: result.nameConfidence, elapsedMs: result.elapsedMs || performance.now() - startedAt,
+          message: result.notices.join(' '), activeStep: 1,
+        });
+      } catch (caught) {
+        if (mountedRef.current && getJob(id)) updateJob(id, {
+          status: 'error', stage: 'Scananalyse mislukt', progress: 0,
+          message: caught instanceof Error ? caught.message : 'Onbekende fout bij de achtergrondscan.',
+        });
+      } finally {
+        cancelQueuedRef.current.delete(id);
+      }
     });
+    cancelQueuedRef.current.set(id, cancel);
   }
 
   async function captureFrame() {
@@ -651,10 +648,19 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     stableSinceRef.current = null;
     lastQuadRef.current = null;
     try {
+      // Re-trigger camera focus for every new card when the browser exposes a
+      // single-shot focus mode, then return to continuous autofocus.
+      const track = streamRef.current?.getVideoTracks()[0];
+      if (track) {
+        const focusMode = await refocusCameraTrack(track);
+        if (focusMode === 'single-shot') setFocusStatus('Autofocus opnieuw ingesteld voor deze kaart');
+        else if (focusMode === 'continuous') setFocusStatus('Continue autofocus actief');
+        else setFocusStatus('Autofocus van de camera actief');
+      }
       // A quick 4-frame sharpness burst is copied to a Blob; OCR never blocks capture.
       const snapshot = await captureSharpestVideoFrame(video, 4);
       enqueueSnapshot(snapshot, 'camera');
-      setVisionStatus('Foto veilig in de scan-inbox — camera blijft klaar voor de volgende kaart.');
+      setVisionStatus('Foto gemaakt — leg de volgende kaart voor.');
     } catch (caught) {
       setManualMessage(caught instanceof Error ? caught.message : 'Foto maken is mislukt.');
     } finally {
@@ -888,17 +894,68 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
   function selectPrinting(id: string, card: CardRecord) {
     const defaultFinish = card.finishes?.includes('nonfoil') ? 'nonfoil' : card.finishes?.[0] || 'nonfoil';
     updateJob(id, {
-      selectedPrinting: card, finish: defaultFinish as Finish, status: 'ready', activeStep: 2,
-      message: 'Printing gekozen. Controleer hieronder foil/nonfoil en voeg daarna alle goedgekeurde kaarten samen toe.',
+      selectedPrinting: card, finish: defaultFinish as Finish, status: 'review', activeStep: 2,
+      message: 'Printing geselecteerd. Controleer set, collector number en foil en druk daarna op Goedkeuren.',
     });
   }
 
+  function approveJob(id: string) {
+    const job = getJob(id);
+    if (!job?.selectedPrinting) {
+      updateJob(id, { activeStep: 2, message: 'Kies eerst de exacte printing voordat je deze kaart goedkeurt.' });
+      return;
+    }
+    updateJob(id, {
+      status: 'ready',
+      activeStep: 2,
+      message: `Goedgekeurd: ${job.selectedPrinting.name} · ${job.selectedPrinting.set_code.toUpperCase()} · #${job.selectedPrinting.collector_number} · ${job.finish}. Nog niet opgeslagen in je collectie.`,
+    });
+  }
+
+  function reopenApproval(id: string) {
+    const job = getJob(id);
+    if (!job || job.status !== 'ready') return;
+    updateJob(id, { status: 'review', message: 'Goedkeuring ingetrokken. Controleer deze kaart opnieuw voordat je opslaat.' });
+  }
+
+  function approveAllSelectedJobs() {
+    const candidates = jobsRef.current.filter((job) => job.status === 'review' && job.selectedPrinting);
+    if (!candidates.length) return;
+    const ids = new Set(candidates.map((job) => job.id));
+    updateJobs((current) => current.map((job) => ids.has(job.id) ? {
+      ...job,
+      status: 'ready' as const,
+      activeStep: 2 as const,
+      message: `Goedgekeurd: ${job.selectedPrinting?.name || job.selectedName}. Nog niet opgeslagen in je collectie.`,
+    } : job));
+    setManualMessage(`${candidates.length} geselecteerde kaart${candidates.length === 1 ? '' : 'en'} goedgekeurd. Je kunt ze nu samen aan je collectie toevoegen.`);
+  }
+
   function removeJob(id: string) {
+    // Remove the scan from the temporary inbox, cancel it if it has not started,
+    // and release its preview URL. Running OCR results are ignored because the
+    // job no longer exists in the inbox.
     cancelQueuedRef.current.get(id)?.();
     cancelQueuedRef.current.delete(id);
     const job = getJob(id);
-    if (job) URL.revokeObjectURL(job.previewUrl);
+    if (job?.previewUrl) URL.revokeObjectURL(job.previewUrl);
     updateJobs((current) => current.filter((entry) => entry.id !== id));
+  }
+
+  function removeAllJobs() {
+    const jobs = jobsRef.current;
+    if (!jobs.length || savingQueue) return;
+    const confirmed = window.confirm(
+      `Weet je zeker dat je alle ${jobs.length} tijdelijke scans en foto's uit de scan-inbox wilt verwijderen? Kaarten die nog niet aan je collectie zijn toegevoegd, gaan verloren.`,
+    );
+    if (!confirmed) return;
+    jobs.forEach((job) => {
+      cancelQueuedRef.current.get(job.id)?.();
+      cancelQueuedRef.current.delete(job.id);
+      if (job.previewUrl) URL.revokeObjectURL(job.previewUrl);
+    });
+    updateJobs(() => []);
+    setManualMessage('Alle tijdelijke scan-foto’s en bijbehorende resultaten zijn uit de inbox verwijderd. Je opgeslagen collectie is niet gewijzigd.');
   }
 
   function setJobStep(id: string, step: InboxStep) {
@@ -923,8 +980,11 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     } finally { setSavingQueue(false); }
   }
 
-  const readyCount = scanJobs.filter((job) => job.status === 'ready').length;
+  const readyCount = scanJobs.filter((job) => job.status === 'ready' && job.selectedPrinting).length;
+  const reviewSelectedCount = scanJobs.filter((job) => job.status === 'review' && job.selectedPrinting).length;
   const processingCount = scanJobs.filter((job) => job.status === 'processing' || job.status === 'queued').length;
+  const activeScanCount = scanJobs.filter((job) => job.status === 'processing').length;
+  const queuedScanCount = scanJobs.filter((job) => job.status === 'queued').length;
 
   return <section className="content-section scanner-layout advanced-scanner-layout">
     <div className="scanner-intro"><span className="eyebrow">MULTI-CAPTURE · PADDLEOCRv6 · SCRYFALL PRINT MATCH</span><h2>Scan door. Controleer ondertussen.</h2><p>Elke duidelijke kaart wordt direct als tijdelijke foto vastgelegd. PP-OCRv6 leest kaartnamen en collector numbers lokaal op je apparaat; Scryfall controleert vervolgens de mogelijke printings.</p></div>
@@ -952,11 +1012,12 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
       </div>
 
       <div className="scanner-match-panel advanced-scan-status-panel">
-        <div className="panel-heading"><div><span className="eyebrow">02 / BACKGROUND ENGINE</span><h3>Scanprocessen</h3></div><span className="step-number">{processingCount.toString().padStart(2, '0')}</span></div>
+        <div className="panel-heading"><div><span className="eyebrow">02 / BACKGROUND ENGINE</span><h3>Scanprocessen</h3><p>Maximaal 5 kaarttaken tegelijk; extra foto's wachten automatisch.</p></div><span className="step-number">{processingCount.toString().padStart(2, '0')}</span></div>
         <div className="scan-engine-stats">
           <div><strong>{scanJobs.length}</strong><span>in inbox</span></div>
-          <div><strong>{processingCount}</strong><span>bezig</span></div>
-          <div><strong>{readyCount}</strong><span>klaar voor collectie</span></div>
+          <div><strong>{activeScanCount}/5</strong><span>actief · max. 5</span></div>
+          <div><strong>{queuedScanCount}</strong><span>in wachtrij</span></div>
+          <div><strong>{readyCount}</strong><span>goedgekeurd</span></div>
         </div>
         <div className="scan-engine-list">
           <div><i className="engine-dot active" /><span><b>PP-OCRv6 Small worker</b><small>Lokale tekstdetectie en tekstherkenning via ONNX Runtime Web</small></span></div>
@@ -972,7 +1033,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
     <div className="scan-inbox-panel">
       <div className="scan-inbox-heading">
         <div><span className="eyebrow">03 / REVIEW IN ANY ORDER</span><h3>Scan-inbox <span>{scanJobs.length} kaarten</span></h3><p>Je kunt oudere resultaten openen, corrigeren of verwijderen terwijl nieuwe kaarten worden verwerkt.</p></div>
-        <div className="scan-queue-actions"><button className="text-action" onClick={() => { scanJobs.filter((job) => job.status === 'ready').forEach((job) => removeJob(job.id)); }} disabled={!readyCount || savingQueue}>Verwijder goedgekeurde</button><button className="primary-button" onClick={() => void commitReadyJobs()} disabled={!readyCount || savingQueue}>{savingQueue ? 'Opslaan…' : `Voeg ${readyCount} goedgekeurde kaarten toe`} <Check size={16} /></button></div>
+        <div className="scan-queue-actions"><button className="text-action scan-delete-all" onClick={removeAllJobs} disabled={!scanJobs.length || savingQueue}><Trash2 size={14} /> Verwijder alle foto's</button><button className="text-action" onClick={() => { scanJobs.filter((job) => job.status === 'ready').forEach((job) => removeJob(job.id)); }} disabled={!readyCount || savingQueue}>Verwijder goedgekeurde</button><button className="secondary-button scan-approve-all" onClick={approveAllSelectedJobs} disabled={!reviewSelectedCount || savingQueue}><Check size={14} /> Keur {reviewSelectedCount} geselecteerd goed</button><button className="primary-button" onClick={() => void commitReadyJobs()} disabled={!readyCount || savingQueue}>{savingQueue ? 'Opslaan…' : `Voeg ${readyCount} goedgekeurde kaarten toe`} <Check size={16} /></button></div>
       </div>
       {!scanJobs.length ? <div className="scan-queue-empty advanced-empty"><Layers3 size={19} /><span>Je inbox is leeg. Start de camera en houd de eerste kaart even stil. Iedere foto wordt hier een aparte controlekaart.</span></div> : <div className="scan-inbox-list">
         {scanJobs.map((job, index) => {
@@ -991,11 +1052,12 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
           };
           return <article className={`scan-inbox-card status-${job.status}`} key={job.id} {...swipeProps}>
             <div className="scan-inbox-card-top">
-              <div className="scan-inbox-card-ident"><span className="scan-inbox-number">{String(index + 1).padStart(2, '0')}</span><span className={`scan-status-chip ${job.status}`}>{job.status === 'queued' ? 'IN WACHTRIJ' : job.status === 'processing' ? 'ANALYSE BEZIG' : job.status === 'ready' ? 'KLAAR VOOR OPSLAAN' : job.status === 'error' ? 'CONTROLE NODIG' : 'CONTROLEER MATCH'}</span><small>{new Date(job.createdAt).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</small></div>
-              <button className="queue-remove" onClick={() => removeJob(job.id)} aria-label="Verwijder deze scan"><X size={15} /></button>
+              <div className="scan-inbox-card-ident"><span className="scan-inbox-number">{String(index + 1).padStart(2, '0')}</span><span className={`scan-status-chip ${job.status}`}>{job.status === 'queued' ? 'IN WACHTRIJ' : job.status === 'processing' ? 'ANALYSE BEZIG' : job.status === 'ready' ? 'GOEDGEKEURD' : job.status === 'error' ? 'CONTROLE NODIG' : 'CONTROLEER MATCH'}</span><small>{new Date(job.createdAt).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</small></div>
+              <button className="queue-remove" onClick={() => removeJob(job.id)} aria-label="Verwijder volledige scan" title="Verwijder volledige scan"><X size={15} /></button>
             </div>
             <div className="scan-inbox-card-body">
               <div className="scan-inbox-photo"><img src={job.previewUrl} alt="Tijdelijke opname van gescande kaart" /></div>
+              <button className="scan-photo-delete" type="button" onClick={() => removeJob(job.id)}><Trash2 size={14} /> Verwijder foto + scan</button>
               <div className="scan-inbox-main">
                 <div className="scan-inbox-card-title"><div><b>{job.selectedPrinting?.name || job.selectedName || job.recognizedName || 'Kaart wordt herkend…'}</b><small>{job.selectedPrinting ? `${job.selectedPrinting.set_name} · ${job.selectedPrinting.set_code.toUpperCase()} · #${job.selectedPrinting.collector_number}` : job.stage}</small></div>{job.elapsedMs > 0 && <small>{(job.elapsedMs / 1000).toFixed(1)}s</small>}</div>
                 {(job.status === 'queued' || job.status === 'processing') && <div className="scan-job-progress"><div><span>{job.stage}</span><b>{Math.round(job.progress * 100)}%</b></div><i><span style={{ width: `${Math.round(job.progress * 100)}%` }} /></i></div>}
@@ -1023,7 +1085,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
                     <button className="secondary-button scan-find-printings" type="button" onClick={() => void searchPrintingsForJob(job.id)}><Search size={14} /> Zoek uitgaven</button>
                   </div>
                   {job.printings.length > 0 && <div className="scan-printing-list"><small>{job.printings.length} PRINTING{job.printings.length === 1 ? '' : 'S'} · KIES DE JUISTE</small>{job.printings.slice(0, 24).map((card) => <div key={card.id} className={`scan-printing-line ${job.selectedPrinting?.id === card.id ? 'chosen' : ''}`}><button type="button" className="scan-printing-pick" onClick={() => selectPrinting(job.id, card)}><img src={card.image_small || ''} alt="" /><span><b>{card.set_name}</b><small>{card.set_code.toUpperCase()} · #{card.collector_number} · {card.lang.toUpperCase()} · {card.released_at || '—'}</small></span><strong>{euro(priceFor(card, card.finishes?.includes('nonfoil') ? 'nonfoil' : card.finishes?.[0] || 'nonfoil'))}</strong>{job.selectedPrinting?.id === card.id && <Check size={15} />}</button></div>)}</div>}
-                  {job.selectedPrinting && <div className="scan-finish-control"><div><b>{job.selectedPrinting.name}</b><small>{job.selectedPrinting.set_name} · #{job.selectedPrinting.collector_number}</small></div><div className="finish-picker"><span>Finish</span>{(['nonfoil', 'foil', 'etched'] as Finish[]).map((finish) => <button key={finish} disabled={!finishOptions.includes(finish)} className={`finish-choice ${job.finish === finish ? 'active' : ''}`} onClick={() => updateJob(job.id, { finish })}>{finish === 'nonfoil' ? 'Nonfoil' : finish === 'foil' ? 'Foil' : 'Etched'}</button>)}</div><div className="scan-finish-price">{euro(priceFor(job.selectedPrinting, job.finish))}</div><span className="scan-ready-confirm"><Check size={14} /> Geselecteerd — staat klaar voor batch-opslag</span></div>}
+                  {job.selectedPrinting && <div className="scan-finish-control"><div><b>{job.selectedPrinting.name}</b><small>{job.selectedPrinting.set_name} · {job.selectedPrinting.set_code.toUpperCase()} · #{job.selectedPrinting.collector_number} · {job.selectedPrinting.lang.toUpperCase()}</small></div><div className="finish-picker"><span>Finish</span>{(['nonfoil', 'foil', 'etched'] as Finish[]).map((finish) => <button key={finish} disabled={!finishOptions.includes(finish)} className={`finish-choice ${job.finish === finish ? 'active' : ''}`} onClick={() => updateJob(job.id, { finish })}>{finish === 'nonfoil' ? 'Nonfoil' : finish === 'foil' ? 'Foil' : 'Etched'}</button>)}</div><div className="scan-finish-price">{euro(priceFor(job.selectedPrinting, job.finish))}</div>{job.status === 'ready' ? <div className="scan-approval-row"><span className="scan-ready-confirm"><Check size={14} /> Goedgekeurd — wacht op batch-opslag</span><button type="button" className="text-action scan-reopen-approval" onClick={() => reopenApproval(job.id)}>Controle heropenen</button></div> : <button type="button" className="primary-button scan-approve-one" onClick={() => approveJob(job.id)}><Check size={15} /> Deze kaart goedkeuren</button>}</div>}
                 </div>}
               </div>
             </div>
@@ -1031,7 +1093,7 @@ function ScannerView({ onAddBatch }: { onAddBatch: (items: Array<{ card: CardRec
         })}
       </div>}
     </div>
-    <div className="catalog-footnote">Kaartfoto's worden alleen tijdelijk in het browsergeheugen verwerkt. De collectie bewaart de Scryfall-ID, finish en hoeveelheid. PP-OCRv6 draait lokaal in een achtergrond-worker; als de browser dat niet ondersteunt, schakelt MTGScanner over naar compatibiliteitsmodus.</div>
+    <div className="catalog-footnote">Kaartfoto's worden alleen tijdelijk in het browsergeheugen verwerkt. De collectie bewaart de Scryfall-ID, finish en hoeveelheid. Maximaal vijf kaarttaken lopen gelijktijdig; meerdere OCR-aanvragen worden slim in één lokale ONNX-worker gebundeld om geheugen te sparen.</div>
   </section>;
 }
 
